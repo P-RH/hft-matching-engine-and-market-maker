@@ -1,0 +1,17 @@
+# Binaries and object files
+bin/
+build/
+*.o
+*.a
+*.so
+*.dylib
+*.out
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Python & plotting cache
+__pycache__/
+*.pyc
+.pytest_cache/
