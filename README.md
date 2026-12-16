@@ -1,8 +1,8 @@
 # High-Performance C++20 Matching Engine & Avellaneda-Stoikov Market Making
 
-[![CI](https://github.com/P-RH/hft-matching-engine-and-market-maker/actions/workflows/ci.yml/badge.svg)](https://github.com/P-RH/hft-matching-engine-and-market-maker/actions/workflows/ci.yml)
-
 A limit order book matching engine (two implementations, benchmarked against each other) and an Avellaneda-Stoikov market-making simulation, in C++20.
+
+[![CI](https://github.com/P-RH/hft-matching-engine-and-market-maker/actions/workflows/ci.yml/badge.svg)](https://github.com/P-RH/hft-matching-engine-and-market-maker/actions/workflows/ci.yml)
 
 ---
 

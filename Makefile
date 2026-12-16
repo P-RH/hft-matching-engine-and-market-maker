@@ -12,7 +12,7 @@ TARGET_TEST = $(BIN_DIR)/test_order_book
 TARGET_BENCHMARK = $(BIN_DIR)/benchmark_order_book
 TARGET_SIM = $(BIN_DIR)/run_simulation
 
-.PHONY: all clean test sanitize benchmark sim plot dirs
+.PHONY: all clean test benchmark sim plot dirs
 
 all: dirs $(TARGET_TEST) $(TARGET_BENCHMARK) $(TARGET_SIM)
 
@@ -36,6 +36,7 @@ test: $(TARGET_TEST)
 	@./$(TARGET_TEST)
 
 # Unit tests built with AddressSanitizer and UndefinedBehaviorSanitizer.
+.PHONY: sanitize
 sanitize: | dirs
 	$(CXX) $(SAN_FLAGS) tests/test_order_book.cpp $(SOURCES_LIB) -o $(BIN_DIR)/test_order_book_san
 	@echo "Running unit tests under ASan + UBSan..."
