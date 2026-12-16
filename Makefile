@@ -35,12 +35,12 @@ test: $(TARGET_TEST)
 	@./$(TARGET_TEST)
 
 benchmark: $(TARGET_BENCHMARK)
-	@echo "Running limit order book benchmark with 3,000,000 orders..."
-	@./$(TARGET_BENCHMARK) 3000000
+	@echo "Running order book benchmark (3,000,000 orders, 5 throughput repetitions)..."
+	@./$(TARGET_BENCHMARK) 3000000 5
 
 sim: $(TARGET_SIM)
-	@echo "Running market making simulation (20,000 steps, 100 Monte Carlo paths)..."
-	@./$(TARGET_SIM) 20000 100
+	@echo "Running market making simulation (20,000 steps, 500 Monte Carlo paths)..."
+	@./$(TARGET_SIM) 20000 500
 
 plot: sim
 	@echo "Generating visualization plots..."

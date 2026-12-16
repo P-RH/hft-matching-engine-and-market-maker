@@ -77,8 +77,7 @@ public:
         quote.reservationPrice = reservation;
 
         // 2. Optimal Total Spread: delta_a + delta_b = gamma * sigma^2 * (T - t) + (2 / gamma) * ln(1 + gamma / k)
-        double optimalSpread = params_.gamma * (params_.sigma * params_.sigma) * tau + (2.0 / params_.gamma) * std::log(1.0 + params_.gamma / params_.k);
-        double halfSpread = optimalSpread / 2.0;
+        double halfSpread = optimalHalfSpread(timeFractionRemaining);
         quote.halfSpread = halfSpread;
 
         // 3. Quotes centered around reservation price:
@@ -128,6 +127,27 @@ public:
         volumeTraded_ += qty;
     }
 
+    // Half-spread the model quotes at time-fraction-remaining `tau` (before
+    // tick rounding). It depends only on time, not on inventory.
+    [[nodiscard]] double optimalHalfSpread(double timeFractionRemaining) const noexcept {
+        double tau = std::max(timeFractionRemaining * params_.T, 1e-4);
+        return 0.5 * (params_.gamma * (params_.sigma * params_.sigma) * tau
+                      + (2.0 / params_.gamma) * std::log(1.0 + params_.gamma / params_.k));
+    }
+
+    // Time-average of optimalHalfSpread over a horizon discretised into
+    // numSteps steps, i.e. exactly the steps the simulator quotes at. Used to
+    // give the naive baseline the same average spread, so the comparison
+    // isolates the effect of inventory skew rather than spread width.
+    [[nodiscard]] double meanHalfSpread(size_t numSteps) const noexcept {
+        if (numSteps == 0) return optimalHalfSpread(1.0);
+        double sum = 0.0;
+        for (size_t i = 0; i < numSteps; ++i) {
+            sum += optimalHalfSpread(1.0 - static_cast<double>(i) / static_cast<double>(numSteps));
+        }
+        return sum / static_cast<double>(numSteps);
+    }
+
     const Params& params() const noexcept { return params_; }
     const MMQuote& lastQuote() const noexcept { return lastQuote_; }
 
@@ -140,7 +160,8 @@ private:
 class NaiveFixedSpreadMarketMaker : public IMarketMaker {
 public:
     struct Params {
-        double fixedHalfSpread{0.05}; // $0.05 constant half spread (10 cents total spread)
+        double fixedHalfSpread{0.05}; // Constant half spread in dollars. The simulation sets this
+                                      // explicitly (matched to AS, plus a sweep).
         int64_t maxInventory{20};     // Max inventory limit
         double tickSize{0.01};        // Tick size ($0.01)
     };

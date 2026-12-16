@@ -1,184 +1,214 @@
 #pragma once
 
-#include <vector>
-#include <cmath>
-#include <numeric>
 #include <algorithm>
-#include <iostream>
+#include <cmath>
+#include <cstdint>
 #include <iomanip>
+#include <iostream>
+#include <limits>
+#include <numeric>
 #include <string>
+#include <vector>
 
 namespace lob {
 
+// Nearest-rank percentile of an already sorted sample, q in [0, 1].
+template <typename T>
+[[nodiscard]] inline double percentileSorted(const std::vector<T>& sorted, double q) {
+    if (sorted.empty()) return 0.0;
+    const double rank = std::ceil(q * static_cast<double>(sorted.size()));
+    const size_t idx = static_cast<size_t>(std::clamp(rank, 1.0, static_cast<double>(sorted.size()))) - 1;
+    return static_cast<double>(sorted[idx]);
+}
+
+// ---------------------------------------------------------------------------
+// Benchmark statistics
+// ---------------------------------------------------------------------------
+
+// Per-sample latency distribution. Samples are in nanoseconds after timer
+// overhead has been subtracted. `resolutionNs` is the length of one counter
+// tick: values within a few ticks of it are quantised and should be read as
+// "at or below this", not as exact numbers.
 struct LatencyStats {
     size_t count{0};
     double minNs{0.0};
-    double maxNs{0.0};
     double meanNs{0.0};
     double p50Ns{0.0};
     double p90Ns{0.0};
     double p99Ns{0.0};
     double p999Ns{0.0};
-    double throughputOpsPerSec{0.0};
-    double totalElapsedSec{0.0};
+    double maxNs{0.0};
+    double resolutionNs{0.0};
 
-    static LatencyStats calculate(std::vector<uint32_t>& latenciesNs, double totalElapsedSec) {
-        LatencyStats stats;
-        stats.count = latenciesNs.size();
-        stats.totalElapsedSec = totalElapsedSec;
-
-        if (stats.count == 0) return stats;
-
-        std::sort(latenciesNs.begin(), latenciesNs.end());
-
-        stats.minNs = latenciesNs.front();
-        stats.maxNs = latenciesNs.back();
-
-        double sum = 0;
-        for (auto l : latenciesNs) sum += l;
-        stats.meanNs = sum / stats.count;
-
-        stats.p50Ns = latenciesNs[static_cast<size_t>(stats.count * 0.50)];
-        stats.p90Ns = latenciesNs[static_cast<size_t>(stats.count * 0.90)];
-        stats.p99Ns = latenciesNs[static_cast<size_t>(stats.count * 0.99)];
-        stats.p999Ns = latenciesNs[static_cast<size_t>(stats.count * 0.999)];
-
-        if (totalElapsedSec > 0) {
-            stats.throughputOpsPerSec = stats.count / totalElapsedSec;
-        }
-        return stats;
+    static LatencyStats calculate(std::vector<double>& samplesNs, double resolutionNs) {
+        LatencyStats s;
+        s.count = samplesNs.size();
+        s.resolutionNs = resolutionNs;
+        if (s.count == 0) return s;
+        std::sort(samplesNs.begin(), samplesNs.end());
+        s.minNs = samplesNs.front();
+        s.maxNs = samplesNs.back();
+        s.meanNs = std::accumulate(samplesNs.begin(), samplesNs.end(), 0.0) / static_cast<double>(s.count);
+        s.p50Ns = percentileSorted(samplesNs, 0.50);
+        s.p90Ns = percentileSorted(samplesNs, 0.90);
+        s.p99Ns = percentileSorted(samplesNs, 0.99);
+        s.p999Ns = percentileSorted(samplesNs, 0.999);
+        return s;
     }
 
-    void print(const std::string& title) const {
-        std::cout << "\n=======================================================\n";
-        std::cout << "  LATENCY & THROUGHPUT BENCHMARK: " << title << "\n";
-        std::cout << "=======================================================\n";
-        std::cout << "  Total Orders Processed : " << count << "\n";
-        std::cout << "  Total Wall Time        : " << std::fixed << std::setprecision(4) << totalElapsedSec << " s\n";
-        std::cout << "  Throughput             : " << std::fixed << std::setprecision(2)
-                  << (throughputOpsPerSec / 1e6) << " Mops/sec ("
-                  << std::setprecision(0) << throughputOpsPerSec << " ops/sec)\n";
-        std::cout << "-------------------------------------------------------\n";
-        std::cout << "  Min Latency            : " << std::fixed << std::setprecision(1) << minNs << " ns\n";
-        std::cout << "  Mean Latency           : " << std::fixed << std::setprecision(1) << meanNs << " ns\n";
-        std::cout << "  Median (p50)           : " << std::fixed << std::setprecision(1) << p50Ns << " ns\n";
-        std::cout << "  p90 Latency            : " << std::fixed << std::setprecision(1) << p90Ns << " ns\n";
-        std::cout << "  p99 Latency            : " << std::fixed << std::setprecision(1) << p99Ns << " ns\n";
-        std::cout << "  p99.9 Latency          : " << std::fixed << std::setprecision(1) << p999Ns << " ns\n";
-        std::cout << "  Max Latency            : " << std::fixed << std::setprecision(1) << maxNs << " ns\n";
-        std::cout << "=======================================================\n";
+    // True when a value is within 4 ticks of zero, i.e. too coarse to compare.
+    [[nodiscard]] bool nearResolution(double ns) const noexcept {
+        return ns < 4.0 * resolutionNs;
     }
 };
 
-struct SimulationMetrics {
-    std::string strategyName;
-    double finalPnL{0.0};
-    double meanPnL{0.0};
-    double pnlStdDev{0.0};
-    double sharpeRatio{0.0};
-    double maxDrawdown{0.0};
-    double meanInventory{0.0};
-    double inventoryStdDev{0.0};
+// Throughput over repeated, untimed-per-operation runs.
+struct ThroughputStats {
+    std::vector<double> mopsPerRun;
+    double medianMops{0.0};
+    double minMops{0.0};
+    double maxMops{0.0};
+
+    static ThroughputStats calculate(std::vector<double> runs) {
+        ThroughputStats s;
+        s.mopsPerRun = runs;
+        if (runs.empty()) return s;
+        std::sort(runs.begin(), runs.end());
+        s.minMops = runs.front();
+        s.maxMops = runs.back();
+        const size_t n = runs.size();
+        s.medianMops = (n % 2) ? runs[n / 2] : 0.5 * (runs[n / 2 - 1] + runs[n / 2]);
+        return s;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Market-making statistics
+// ---------------------------------------------------------------------------
+
+// Outcome of one strategy on one simulated path.
+struct PathMetrics {
+    double finalPnL{0.0};            // cash + inventory marked to final mid (no liquidation cost)
+    double maxDrawdown{0.0};         // largest peak-to-trough fall of the PnL path
+    double inventoryStdDev{0.0};     // std of inventory over time on this path
+    int64_t terminalInventory{0};    // inventory left at T
     int64_t minInventory{0};
     int64_t maxInventory{0};
-    uint64_t totalFills{0};
-    double totalVolumeTraded{0.0};
+    uint64_t fills{0};
+    double meanQuotedHalfSpread{0.0}; // average (ask - bid) / 2 actually quoted, after tick rounding
 
-    static SimulationMetrics compute(
-        const std::string& name,
-        const std::vector<double>& pnlSeries,
-        const std::vector<int64_t>& invSeries,
-        uint64_t fills,
-        double volume) {
-        
-        SimulationMetrics m;
-        m.strategyName = name;
-        m.totalFills = fills;
-        m.totalVolumeTraded = volume;
-
+    static PathMetrics compute(const std::vector<double>& pnlSeries,
+                               const std::vector<int64_t>& invSeries,
+                               double sumQuotedHalfSpread,
+                               uint64_t fills) {
+        PathMetrics m;
+        m.fills = fills;
         if (pnlSeries.empty()) return m;
 
         m.finalPnL = pnlSeries.back();
-
-        // Calculate PnL steps (returns) for Sharpe Ratio
-        std::vector<double> pnlSteps;
-        pnlSteps.reserve(pnlSeries.size() - 1);
-        double peak = pnlSeries[0];
-        double maxDd = 0.0;
-
-        for (size_t i = 1; i < pnlSeries.size(); ++i) {
-            double step = pnlSeries[i] - pnlSeries[i - 1];
-            pnlSteps.push_back(step);
-            if (pnlSeries[i] > peak) {
-                peak = pnlSeries[i];
-            } else {
-                double dd = peak - pnlSeries[i];
-                if (dd > maxDd) maxDd = dd;
-            }
-        }
-        m.maxDrawdown = maxDd;
-
-        // Mean and std of PnL step returns
-        if (!pnlSteps.empty()) {
-            double sumSteps = std::accumulate(pnlSteps.begin(), pnlSteps.end(), 0.0);
-            double meanStep = sumSteps / pnlSteps.size();
-
-            double varStep = 0.0;
-            for (double s : pnlSteps) {
-                varStep += (s - meanStep) * (s - meanStep);
-            }
-            varStep /= pnlSteps.size();
-            double stdStep = std::sqrt(varStep);
-
-            // Sharpe = (mean / std) * sqrt(steps)
-            if (stdStep > 1e-9) {
-                m.sharpeRatio = (meanStep / stdStep) * std::sqrt(pnlSteps.size());
-            } else {
-                m.sharpeRatio = 0.0;
-            }
+        double peak = pnlSeries.front();
+        for (double v : pnlSeries) {
+            peak = std::max(peak, v);
+            m.maxDrawdown = std::max(m.maxDrawdown, peak - v);
         }
 
-        // Inventory statistics
-        if (!invSeries.empty()) {
-            double invSum = 0.0;
-            int64_t minI = invSeries[0];
-            int64_t maxI = invSeries[0];
-            for (auto q : invSeries) {
-                invSum += q;
-                if (q < minI) minI = q;
-                if (q > maxI) maxI = q;
-            }
-            m.meanInventory = invSum / invSeries.size();
-            m.minInventory = minI;
-            m.maxInventory = maxI;
-
-            double invVar = 0.0;
-            for (auto q : invSeries) {
-                double diff = q - m.meanInventory;
-                invVar += diff * diff;
-            }
-            invVar /= invSeries.size();
-            m.inventoryStdDev = std::sqrt(invVar);
+        const double n = static_cast<double>(invSeries.size());
+        double sum = 0.0;
+        m.minInventory = invSeries.front();
+        m.maxInventory = invSeries.front();
+        for (auto q : invSeries) {
+            sum += static_cast<double>(q);
+            m.minInventory = std::min(m.minInventory, q);
+            m.maxInventory = std::max(m.maxInventory, q);
         }
-
+        const double mean = sum / n;
+        double var = 0.0;
+        for (auto q : invSeries) {
+            const double d = static_cast<double>(q) - mean;
+            var += d * d;
+        }
+        m.inventoryStdDev = std::sqrt(var / n);
+        m.terminalInventory = invSeries.back();
+        m.meanQuotedHalfSpread = sumQuotedHalfSpread / static_cast<double>(pnlSeries.size());
         return m;
     }
+};
 
-    void print() const {
-        std::cout << "\n=======================================================\n";
-        std::cout << "  MARKET MAKING PERFORMANCE: " << strategyName << "\n";
-        std::cout << "=======================================================\n";
-        std::cout << "  Final PnL              : $" << std::fixed << std::setprecision(2) << finalPnL << "\n";
-        std::cout << "  Sharpe Ratio           : " << std::fixed << std::setprecision(3) << sharpeRatio << "\n";
-        std::cout << "  Max Drawdown           : $" << std::fixed << std::setprecision(2) << maxDrawdown << "\n";
-        std::cout << "-------------------------------------------------------\n";
-        std::cout << "  Mean Inventory         : " << std::fixed << std::setprecision(2) << meanInventory << "\n";
-        std::cout << "  Inventory Std Dev      : " << std::fixed << std::setprecision(2) << inventoryStdDev << "\n";
-        std::cout << "  Inventory Range        : [" << minInventory << ", " << maxInventory << "]\n";
-        std::cout << "-------------------------------------------------------\n";
-        std::cout << "  Total Fills Executed   : " << totalFills << "\n";
-        std::cout << "  Total Volume Traded    : " << std::setprecision(0) << totalVolumeTraded << " units\n";
-        std::cout << "=======================================================\n";
+// Statistics of a quantity across Monte Carlo paths.
+struct SampleStats {
+    double mean{0.0};
+    double stdDev{0.0};   // sample standard deviation across paths
+    double stdError{0.0}; // standard error of the mean
+    double p05{0.0};
+    double p50{0.0};
+    double p95{0.0};
+
+    static SampleStats of(std::vector<double> xs) {
+        SampleStats s;
+        const size_t n = xs.size();
+        if (n == 0) return s;
+        s.mean = std::accumulate(xs.begin(), xs.end(), 0.0) / static_cast<double>(n);
+        if (n > 1) {
+            double var = 0.0;
+            for (double x : xs) var += (x - s.mean) * (x - s.mean);
+            s.stdDev = std::sqrt(var / static_cast<double>(n - 1));
+            s.stdError = s.stdDev / std::sqrt(static_cast<double>(n));
+        }
+        std::sort(xs.begin(), xs.end());
+        s.p05 = percentileSorted(xs, 0.05);
+        s.p50 = percentileSorted(xs, 0.50);
+        s.p95 = percentileSorted(xs, 0.95);
+        return s;
+    }
+};
+
+// Ensemble summary of one strategy across all paths. Every figure here is an
+// ensemble statistic; nothing is taken from a single path.
+struct EnsembleSummary {
+    std::string label;
+    SampleStats pnl;               // terminal PnL across paths
+    SampleStats inventoryStdDev;   // per-path inventory std, across paths
+    SampleStats terminalInventory; // inventory at T, across paths
+    SampleStats absTerminalInventory;
+    SampleStats maxDrawdown;
+    SampleStats fills;
+    double meanQuotedHalfSpread{0.0};
+    int64_t worstInventoryLow{0};  // most negative inventory seen on any path
+    int64_t worstInventoryHigh{0}; // most positive inventory seen on any path
+
+    // Mean / std of terminal PnL across paths. This is a per-horizon
+    // risk-adjusted return, NOT an annualised Sharpe ratio: the simulated
+    // horizon T has no calendar meaning.
+    [[nodiscard]] double pnlToRisk() const noexcept {
+        return pnl.stdDev > 0.0 ? pnl.mean / pnl.stdDev : 0.0;
+    }
+
+    static EnsembleSummary of(const std::string& label, const std::vector<PathMetrics>& paths) {
+        EnsembleSummary e;
+        e.label = label;
+        std::vector<double> pnl, invStd, termInv, absTermInv, dd, fills;
+        double hs = 0.0;
+        e.worstInventoryLow = std::numeric_limits<int64_t>::max();
+        e.worstInventoryHigh = std::numeric_limits<int64_t>::min();
+        for (const auto& p : paths) {
+            pnl.push_back(p.finalPnL);
+            invStd.push_back(p.inventoryStdDev);
+            termInv.push_back(static_cast<double>(p.terminalInventory));
+            absTermInv.push_back(std::abs(static_cast<double>(p.terminalInventory)));
+            dd.push_back(p.maxDrawdown);
+            fills.push_back(static_cast<double>(p.fills));
+            hs += p.meanQuotedHalfSpread;
+            e.worstInventoryLow = std::min(e.worstInventoryLow, p.minInventory);
+            e.worstInventoryHigh = std::max(e.worstInventoryHigh, p.maxInventory);
+        }
+        e.pnl = SampleStats::of(pnl);
+        e.inventoryStdDev = SampleStats::of(invStd);
+        e.terminalInventory = SampleStats::of(termInv);
+        e.absTerminalInventory = SampleStats::of(absTermInv);
+        e.maxDrawdown = SampleStats::of(dd);
+        e.fills = SampleStats::of(fills);
+        e.meanQuotedHalfSpread = paths.empty() ? 0.0 : hs / static_cast<double>(paths.size());
+        return e;
     }
 };
 

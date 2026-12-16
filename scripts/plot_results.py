@@ -30,7 +30,7 @@ def plot_single_trajectory(csv_path="results/simulation_trajectory.csv", out_dir
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8), sharex=True, gridspec_kw={'height_ratios': [2, 1]})
     
     ax1.plot(time, as_pnl, label="Avellaneda-Stoikov (Inventory-Aware)", color="#1f77b4", linewidth=2.0)
-    ax1.plot(time, naive_pnl, label="Naive Fixed-Spread Quoter", color="#d62728", linewidth=1.8, linestyle="--")
+    ax1.plot(time, naive_pnl, label="Naive Fixed-Spread (same average spread)", color="#d62728", linewidth=1.8, linestyle="--")
     ax1.set_ylabel("Cumulative PnL ($)", fontsize=12, fontweight="bold")
     ax1.set_title("Market Maker PnL Trajectory: Avellaneda-Stoikov vs Naive Quoter", fontsize=14, fontweight="bold")
     ax1.grid(True, linestyle=":", alpha=0.6)
@@ -52,7 +52,7 @@ def plot_single_trajectory(csv_path="results/simulation_trajectory.csv", out_dir
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
 
     ax1.plot(time, as_inv, label="Avellaneda-Stoikov", color="#1f77b4", alpha=0.85, linewidth=1.5)
-    ax1.plot(time, naive_inv, label="Naive Fixed-Spread", color="#d62728", alpha=0.75, linewidth=1.2, linestyle="--")
+    ax1.plot(time, naive_inv, label="Naive Fixed-Spread (matched)", color="#d62728", alpha=0.75, linewidth=1.2, linestyle="--")
     ax1.axhline(0, color="black", linestyle=":", alpha=0.5)
     ax1.set_xlabel("Time Horizon $t / T$", fontsize=12, fontweight="bold")
     ax1.set_ylabel("Inventory Position $q_t$", fontsize=12, fontweight="bold")
@@ -62,7 +62,7 @@ def plot_single_trajectory(csv_path="results/simulation_trajectory.csv", out_dir
 
     bins = np.linspace(min(np.min(as_inv), np.min(naive_inv)) - 2, max(np.max(as_inv), np.max(naive_inv)) + 2, 25)
     ax2.hist(as_inv, bins=bins, alpha=0.6, color="#1f77b4", label=rf"Avellaneda-Stoikov ($\sigma_q$={np.std(as_inv):.2f})", density=True)
-    ax2.hist(naive_inv, bins=bins, alpha=0.5, color="#d62728", label=rf"Naive Fixed ($\sigma_q$={np.std(naive_inv):.2f})", density=True)
+    ax2.hist(naive_inv, bins=bins, alpha=0.5, color="#d62728", label=rf"Naive Matched ($\sigma_q$={np.std(naive_inv):.2f})", density=True)
     ax2.set_xlabel("Inventory $q$", fontsize=12, fontweight="bold")
     ax2.set_ylabel("Probability Density", fontsize=12, fontweight="bold")
     ax2.set_title("Inventory Distribution Histogram", fontsize=13, fontweight="bold")
@@ -101,51 +101,103 @@ def plot_single_trajectory(csv_path="results/simulation_trajectory.csv", out_dir
     plt.close()
     print(f"Generated {skew_out}")
 
+def load_paths(csv_path):
+    import csv
+    by_strategy = {}
+    with open(csv_path) as f:
+        for row in csv.DictReader(f):
+            by_strategy.setdefault(row["strategy"], []).append(row)
+    def col(strategy, name):
+        return np.array([float(r[name]) for r in by_strategy[strategy]])
+    return by_strategy, col
+
+
 def plot_monte_carlo(csv_path="results/monte_carlo_results.csv", out_dir="results"):
     if not os.path.exists(csv_path):
         print(f"File not found: {csv_path}")
         return
 
-    data = np.genfromtxt(csv_path, delimiter=",", names=True)
-    as_pnl = data["as_pnl"]
-    naive_pnl = data["naive_pnl"]
-    as_sharpe = data["as_sharpe"]
-    naive_sharpe = data["naive_sharpe"]
-    as_inv_std = data["as_inv_std"]
-    naive_inv_std = data["naive_inv_std"]
+    _, col = load_paths(csv_path)
+    groups = [("avellaneda_stoikov", "Avellaneda-Stoikov"),
+              ("naive_matched", "Naive (same avg spread)"),
+              ("naive_0.05", "Naive ($0.05, old baseline)")]
+    labels = [g[1] for g in groups]
+    n_paths = len(col("avellaneda_stoikov", "final_pnl"))
 
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(18, 5))
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5))
+    panels = [
+        ("final_pnl", "Terminal PnL ($)", "Terminal PnL across paths", "#c6dbef", "#1f77b4"),
+        ("inv_std", r"Inventory std over time $\sigma_q$", "Inventory risk", "#fdd0a2", "#e6550d"),
+        ("max_drawdown", "Max drawdown ($)", "Max drawdown per path", "#c7e9c0", "#2ca02c"),
+    ]
+    for ax, (name, ylabel, title, face, edge) in zip(axes, panels):
+        data = [col(g[0], name) for g in groups]
+        ax.boxplot(data, tick_labels=labels, patch_artist=True,
+                   boxprops=dict(facecolor=face, color=edge),
+                   medianprops=dict(color="black", linewidth=1.5))
+        means = ", ".join(f"{np.mean(d):.2f}" for d in data)
+        ax.set_ylabel(ylabel, fontsize=11, fontweight="bold")
+        ax.set_title(f"{title}\n(means: {means})", fontsize=12, fontweight="bold")
+        ax.tick_params(axis="x", labelsize=9)
+        ax.grid(True, linestyle=":", alpha=0.6)
 
-    # PnL distribution
-    ax1.boxplot([as_pnl, naive_pnl], tick_labels=["Avellaneda-Stoikov", "Naive Fixed"], patch_artist=True,
-                boxprops=dict(facecolor="#c6dbef", color="#1f77b4"),
-                medianprops=dict(color="black", linewidth=1.5))
-    ax1.set_ylabel("Final PnL ($)", fontsize=11, fontweight="bold")
-    ax1.set_title(f"Monte Carlo Final PnL\n(AS Mean: ${np.mean(as_pnl):.2f} vs Naive: ${np.mean(naive_pnl):.2f})", fontsize=12, fontweight="bold")
-    ax1.grid(True, linestyle=":", alpha=0.6)
-
-    # Sharpe distribution
-    ax2.boxplot([as_sharpe, naive_sharpe], tick_labels=["Avellaneda-Stoikov", "Naive Fixed"], patch_artist=True,
-                boxprops=dict(facecolor="#c7e9c0", color="#2ca02c"),
-                medianprops=dict(color="black", linewidth=1.5))
-    ax2.set_ylabel("Sharpe Ratio", fontsize=11, fontweight="bold")
-    ax2.set_title(f"Monte Carlo Sharpe Ratio\n(AS Mean: {np.mean(as_sharpe):.2f} vs Naive: {np.mean(naive_sharpe):.2f})", fontsize=12, fontweight="bold")
-    ax2.grid(True, linestyle=":", alpha=0.6)
-
-    # Inventory Std Dev
-    ax3.boxplot([as_inv_std, naive_inv_std], tick_labels=["Avellaneda-Stoikov", "Naive Fixed"], patch_artist=True,
-                boxprops=dict(facecolor="#fdd0a2", color="#e6550d"),
-                medianprops=dict(color="black", linewidth=1.5))
-    ax3.set_ylabel(r"Inventory Std Dev $\sigma_q$", fontsize=11, fontweight="bold")
-    ax3.set_title(f"Inventory Risk\n(AS: {np.mean(as_inv_std):.2f} vs Naive: {np.mean(naive_inv_std):.2f})", fontsize=12, fontweight="bold")
-    ax3.grid(True, linestyle=":", alpha=0.6)
-
+    fig.suptitle(f"Monte Carlo ensemble, {n_paths} paths, common random numbers", fontsize=13)
     plt.tight_layout()
     mc_out = os.path.join(out_dir, "monte_carlo_distributions.png")
     plt.savefig(mc_out, dpi=200)
     plt.close()
     print(f"Generated {mc_out}")
 
+
+def plot_spread_sweep(csv_path="results/spread_sweep.csv", out_dir="results"):
+    if not os.path.exists(csv_path):
+        print(f"File not found: {csv_path}")
+        return
+    import csv
+    with open(csv_path) as f:
+        rows = list(csv.DictReader(f))
+    asr = next(r for r in rows if r["strategy"] == "avellaneda_stoikov")
+    naive = sorted((r for r in rows if r["strategy"].startswith("naive_") and r["strategy"] != "naive_matched"),
+                   key=lambda r: float(r["mean_quoted_half_spread"]))
+    h = np.array([float(r["mean_quoted_half_spread"]) for r in naive])
+    pnl = np.array([float(r["pnl_mean"]) for r in naive])
+    se = np.array([float(r["pnl_se"]) for r in naive])
+    pnl_std = np.array([float(r["pnl_std"]) for r in naive])
+    inv = np.array([float(r["inv_std_mean"]) for r in naive])
+    as_h = float(asr["mean_quoted_half_spread"])
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))
+    ax1.errorbar(h, pnl, yerr=1.96 * se, fmt="o-", color="#d62728", capsize=3, label="Naive: mean PnL (95% CI)")
+    ax1.fill_between(h, pnl - pnl_std, pnl + pnl_std, color="#d62728", alpha=0.12, label="Naive: +/- 1 std across paths")
+    ax1.errorbar([as_h], [float(asr["pnl_mean"])], yerr=[1.96 * float(asr["pnl_se"])], fmt="s", color="#1f77b4",
+                 markersize=9, capsize=3, label="Avellaneda-Stoikov")
+    ax1.errorbar([as_h], [float(asr["pnl_mean"])], yerr=[float(asr["pnl_std"])], fmt="none", color="#1f77b4",
+                 alpha=0.4, elinewidth=8)
+    ax1.axvline(as_h, color="gray", linestyle=":")
+    ax1.set_xlabel("Average quoted half-spread ($)", fontsize=12, fontweight="bold")
+    ax1.set_ylabel("Terminal PnL ($)", fontsize=12, fontweight="bold")
+    ax1.set_title("PnL vs spread: AS sits on the naive curve", fontsize=13, fontweight="bold")
+    ax1.grid(True, linestyle=":", alpha=0.6)
+    ax1.legend(fontsize=10, loc="lower right")
+
+    ax2.plot(h, inv, "o-", color="#d62728", label="Naive fixed spread")
+    ax2.plot([as_h], [float(asr["inv_std_mean"])], "s", color="#1f77b4", markersize=9, label="Avellaneda-Stoikov")
+    ax2.axvline(as_h, color="gray", linestyle=":")
+    ax2.set_xlabel("Average quoted half-spread ($)", fontsize=12, fontweight="bold")
+    ax2.set_ylabel(r"Mean inventory std $\sigma_q$", fontsize=12, fontweight="bold")
+    ax2.set_title("Inventory risk vs spread: where AS actually wins", fontsize=13, fontweight="bold")
+    ax2.set_ylim(bottom=0)
+    ax2.grid(True, linestyle=":", alpha=0.6)
+    ax2.legend(fontsize=10)
+
+    plt.tight_layout()
+    out = os.path.join(out_dir, "spread_sweep.png")
+    plt.savefig(out, dpi=200)
+    plt.close()
+    print(f"Generated {out}")
+
+
 if __name__ == "__main__":
     plot_single_trajectory()
     plot_monte_carlo()
+    plot_spread_sweep()
