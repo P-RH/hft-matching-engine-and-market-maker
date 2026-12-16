@@ -31,8 +31,16 @@ public:
     }
     [[nodiscard]] uint64_t fillCount() const noexcept { return fillCount_; }
     [[nodiscard]] double volumeTraded() const noexcept { return volumeTraded_; }
+    [[nodiscard]] double netFees() const noexcept { return netFees_; }
+
+    // Exchange fees (positive) or rebates (negative), in dollars.
+    void chargeFee(double dollars) noexcept {
+        cash_ -= dollars;
+        netFees_ += dollars;
+    }
 
     virtual void reset() {
+        netFees_ = 0.0;
         cash_ = 0.0;
         inventory_ = 0;
         fillCount_ = 0;
@@ -44,6 +52,7 @@ protected:
     int64_t inventory_{0};
     uint64_t fillCount_{0};
     double volumeTraded_{0.0};
+    double netFees_{0.0};
 };
 
 // Avellaneda-Stoikov Market Maker

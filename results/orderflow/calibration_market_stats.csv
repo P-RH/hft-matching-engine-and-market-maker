@@ -1,0 +1,3 @@
+market,mean_spread_ticks,frac_spread_one_tick,frac_one_sided,frac_crossed,depth0,depth1,depth2,depth3,depth4,prints_per_min,informed_volume_share,mid_vol,fair_vol,tracking_error,trade_autocorr1
+cst_only,1.34598,0.753855,1.28172e-05,0,2.12787,1.62769,1.60419,1.6124,1.60445,1.87851,0,1.04544,0,12.4462,-0.315589
+base,1.52324,0.661632,1.79441e-05,0,1.96726,1.53897,1.5715,1.58823,1.56248,2.73013,0.312364,1.26152,0.500479,2.11739,-0.347709

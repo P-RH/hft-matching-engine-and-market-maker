@@ -1,0 +1,110 @@
+Running order-flow market-making simulation (500 test paths, 100 calibration paths, 200 per scenario)...
+=====================================================================
+  MARKET MAKING IN THE MATCHING ENGINE WITH SIMULATED ORDER FLOW
+=====================================================================
+  Session 390 min after 30 min burn-in, tick $0.01, quote size 2 lots, inventory limit +/-10
+  Noise flow: Cont-Stoikov-Talreja (2010) estimates; fair value vol 0.50 ticks/sqrt(min);
+  informed arrivals 2.0/min, size 1, edge 0.5 tick; requote every 0.10 min
+  Fees: maker rebate 0.20 tick/lot, taker fee 0.30 tick/lot
+  Paths: 100 calibration, 500 test (disjoint seeds), 200 per sensitivity scenario
+
+1. CALIBRATION CHECKS (background flow only, calibration seeds)
+  Pure CST noise flow (no fair value, no informed traders):
+    mean spread 1.35 ticks, one tick 75% of the time, one-sided 0.00%, crossed 0.00%
+    mean depth at best .. best+4 (lots): 2.13 1.63 1.60 1.61 1.60
+    1.88 prints/min, informed share of volume 0%
+    mid vol 1.05 ticks/sqrt(min) (fair value 0.00), std(mid - fair) 12.45 ticks
+    lag-1 autocorrelation of trade-price changes -0.316
+  Base market (CST noise + fair value + informed traders):
+    mean spread 1.52 ticks, one tick 66% of the time, one-sided 0.00%, crossed 0.00%
+    mean depth at best .. best+4 (lots): 1.97 1.54 1.57 1.59 1.56
+    2.73 prints/min, informed share of volume 31%
+    mid vol 1.26 ticks/sqrt(min) (fair value 0.50), std(mid - fair) 2.12 ticks
+    lag-1 autocorrelation of trade-price changes -0.348
+
+  Stylised-fact checks:
+    [ ok ] Book never crossed                                                 0.00%
+    [ ok ] Book almost never one-sided (< 1%)                                 0.00%
+    [ ok ] Large-tick regime: spread is 1 tick most of the time (> 50%)       66%
+    [ ok ] Mean spread between 1 and 3 ticks                                  1.52
+    [ ok ] Bid-ask bounce: lag-1 trade-price autocorrelation < 0              -0.348
+    [ ok ] Price discovery: mid tracks fair value (std(mid - V) < 3 ticks)    2.12
+    [ ok ] Informed share of volume between 10% and 50%                       31%
+
+  Estimated from the calibration set (what the strategy is given):
+    sigma of observed mid      : 1.262 ticks/sqrt(min)  (fair value's true vol is 0.50)
+    fill intensity A exp(-k d) : A = 0.697 /min, k = 0.858 /tick (12 points)
+
+2. STRATEGY SET-UP ON THE CALIBRATION SET
+  gamma      liq. PnL (ticks)    PnL/std    inv std  half-spread
+  0.02          4.65 +/- 3.33       0.14       2.30         1.63
+  0.05         14.87 +/- 2.42       0.61       1.59         1.71
+  0.10         18.56 +/- 1.97       0.94       1.19         1.74
+  0.20         17.44 +/- 1.41       1.24       0.82         2.02
+  0.50         10.43 +/- 1.14       0.92       0.49         2.45
+  1.00          4.95 +/- 0.83       0.60       0.31         3.21
+  2.00          1.45 +/- 0.61       0.24       0.21         4.75
+  -> gamma = 0.10 (highest mean liquidated PnL); AS quotes a mean half-spread of 1.736 ticks
+  -> naive half-spread parameter 1.12 ticks gives the closest realised spread
+
+3. TEST SET: 500 paths, mean +/- standard error. Money in ticks x lots (1 lot moving 1 tick)
+  Metric                                           Avellaneda-Stoikov    Naive (same spread)
+  Quoted half-spread (ticks)                          1.735 +/- 0.001        1.630 +/- 0.000
+  PnL after liquidation                                16.02 +/- 0.91         -2.39 +/- 2.48
+  Std of PnL after liquidation                                  20.36                  55.47
+  Mean / std of PnL (per session)                                0.79                  -0.04
+  PnL marked to mid, no liquidation                    21.41 +/- 0.87         12.24 +/- 2.31
+  Liquidation cost (incl. taker fee)                    5.38 +/- 0.28         14.64 +/- 0.64
+  Fills per session                                      48.6 +/- 0.4           44.9 +/- 0.4
+  Volume per session (lots)                              48.6 +/- 0.4           44.9 +/- 0.4
+  Inventory std over time (lots)                        1.21 +/- 0.01          2.77 +/- 0.04
+  |Terminal inventory| (lots)                           2.62 +/- 0.09          4.93 +/- 0.14
+  Max drawdown                                         25.31 +/- 0.61         84.01 +/- 2.04
+  Edge at fill vs mid (ticks/lot)                     1.262 +/- 0.003        1.301 +/- 0.003
+  Markout vs mid after 1 min (ticks/lot)              0.760 +/- 0.011        0.890 +/- 0.012
+  Markout vs mid after 5 min (ticks/lot)              0.433 +/- 0.016        0.476 +/- 0.019
+  Edge vs true fair value (ticks/lot)                 0.222 +/- 0.015        0.057 +/- 0.020
+  Share of volume vs informed takers                  0.312 +/- 0.003        0.342 +/- 0.004
+  Share of fills that were partial                    0.899 +/- 0.002        0.876 +/- 0.002
+
+  Paired difference in liquidated PnL, AS minus naive: 18.42 +/- 2.33  (t = 7.91)
+  Lots the book could not absorb at liquidation (all paths, both strategies): 20
+
+4. SENSITIVITY (200 test paths each; strategy calibration frozen)
+  Scenario                               AS liq. PnL   AS std    Naive liq. PnL   Nv std        AS - naive  AS inv  Nv inv  AS mk5  Nv mk5
+  base                                18.12 +/- 1.31    18.52     1.84 +/- 3.71    52.41    16.28 +/- 3.45    1.17    2.76    0.44    0.49
+  no informed traders                 14.84 +/- 1.30    18.44    17.14 +/- 3.89    55.00    -2.30 +/- 3.56    0.89    1.64    0.96    1.12
+  informed arrivals x2                15.97 +/- 1.51    21.32    -4.69 +/- 4.02    56.85    20.67 +/- 3.84    1.37    3.35    0.21    0.14
+  informed order size 2              -13.40 +/- 2.20    31.11   -54.41 +/- 3.95    55.82    41.00 +/- 4.23    1.75    4.54   -0.16   -0.34
+  fair-value vol x2                    8.96 +/- 2.02    28.59   -19.16 +/- 7.24   102.40    28.12 +/- 7.05    1.30    3.04    0.32    0.33
+  noise limit-order rate x0.5         68.86 +/- 5.35    75.72   -20.22 +/- 7.97   112.71    89.08 +/- 7.18    2.22    5.75    0.27    0.48
+  noise market-order rate x2         126.97 +/- 2.87    40.57    90.91 +/- 4.74    66.97    36.06 +/- 4.76    1.57    4.41    0.65    0.75
+  requote every 0.02 min (faster)     15.35 +/- 1.30    18.43     2.77 +/- 3.46    48.99    12.58 +/- 3.17    0.98    2.26    0.64    0.79
+  requote every 0.5 min (slower)      35.89 +/- 1.99    28.18    12.23 +/- 4.31    60.92    23.66 +/- 4.13    1.68    3.98    0.38    0.44
+  no maker rebate, no taker fee        9.21 +/- 1.28    18.04    -5.73 +/- 3.69    52.25    14.94 +/- 3.42    1.17    2.76    0.44    0.49
+  quote size 1 lot                    18.74 +/- 1.23    17.34     1.63 +/- 3.40    48.15    17.11 +/- 3.26    1.10    2.52    0.46    0.50
+  quote size 5 lots                   17.95 +/- 1.33    18.87     1.36 +/- 3.73    52.73    16.59 +/- 3.47    1.20    2.83    0.44    0.49
+  AS sigma misestimated x0.5          10.32 +/- 2.22    31.34     1.84 +/- 3.71    52.41     8.49 +/- 2.88    2.05    2.76    0.49    0.49
+  AS sigma misestimated x2            12.65 +/- 0.87    12.32     1.84 +/- 3.71    52.41    10.81 +/- 3.73    0.58    2.76    0.40    0.49
+  AS k misestimated x0.5               2.56 +/- 0.76    10.73     1.84 +/- 3.71    52.41     0.72 +/- 3.59    0.67    2.76    0.81    0.49
+  AS k misestimated x2                58.39 +/- 1.85    26.12     1.84 +/- 3.71    52.41    56.55 +/- 4.05    1.22    2.76    0.27    0.49
+  AS gamma = 0.02                      8.38 +/- 2.49    35.28     1.84 +/- 3.71    52.41     6.55 +/- 2.65    2.25    2.76    0.48    0.49
+  AS gamma = 0.05                     13.92 +/- 1.63    22.98     1.84 +/- 3.71    52.41    12.09 +/- 3.41    1.56    2.76    0.47    0.49
+  AS gamma = 0.20                     16.94 +/- 1.02    14.39     1.84 +/- 3.71    52.41    15.10 +/- 3.65    0.85    2.76    0.45    0.49
+  AS gamma = 0.50                     11.12 +/- 0.77    10.85     1.84 +/- 3.71    52.41     9.29 +/- 3.77    0.51    2.76    0.40    0.49
+  AS gamma = 1.00                      4.68 +/- 0.54     7.57     1.84 +/- 3.71    52.41     2.84 +/- 3.69    0.32    2.76    0.31    0.49
+  AS gamma = 2.00                      2.74 +/- 0.39     5.57     1.84 +/- 3.71    52.41     0.90 +/- 3.66    0.20    2.76    0.34    0.49
+
+5. NAIVE HALF-SPREAD SWEEP (200 test paths; base market)
+  Strategy                   Quoted h          Liq. PnL      Std  PnL/std  Inv std
+  avellaneda_stoikov             1.73    18.12 +/- 1.31    18.52     0.98     1.17
+  naive_0.50                     0.61     3.89 +/- 5.94    83.97     0.05     6.29
+  naive_0.75                     1.36    -1.93 +/- 4.68    66.23    -0.03     4.56
+  naive_1.00                     1.42     1.19 +/- 4.55    64.32     0.02     4.40
+  naive_1.50                     1.63     1.84 +/- 3.71    52.41     0.04     2.76
+  naive_2.00                     2.37     0.85 +/- 2.31    32.72     0.03     1.63
+  naive_2.50                     2.82    -0.22 +/- 1.55    21.93    -0.01     1.05
+  naive_3.00                     3.37    -0.53 +/- 1.04    14.68    -0.04     0.64
+  naive_4.00                     4.45     0.26 +/- 0.47     6.71     0.04     0.22
+
+  Results written to results/orderflow/

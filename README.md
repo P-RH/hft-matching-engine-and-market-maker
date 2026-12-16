@@ -1,6 +1,6 @@
 # High-Performance C++20 Matching Engine & Avellaneda-Stoikov Market Making
 
-A limit order book matching engine (two implementations, benchmarked against each other) and an Avellaneda-Stoikov market-making simulation, in C++20.
+A limit order book matching engine (two implementations, benchmarked against each other) and an Avellaneda-Stoikov market maker that quotes inside that engine against simulated order flow, in C++20.
 
 ---
 
@@ -30,12 +30,12 @@ A limit order book matching engine (two implementations, benchmarked against eac
                                                   | Execution Reports
                                                   v
                                +-------------------------------------+
-                               |         Simulation Engine           |
-                               |  Poisson Arrivals & Brownian Motion |
+                               |   Order-Flow Simulation (Part 2)    |
+                               | CST noise traders, informed traders |
                                +-------------------------------------+
 ```
 
-> **Current state:** the diagram shows the intended design. Today the market-making simulation (Part 2) runs on its own fill model and does not send orders to the matching engine; routing its quotes through `FastOrderBook` is planned.
+> The order-flow simulation (Part 2) runs exactly this loop: simulated noise and informed traders and the market maker all send orders to `FastOrderBook`, and fills come from its matching. The simpler closed-form simulator (Part 3) is kept as a baseline and does not use the book.
 
 ---
 
@@ -88,7 +88,126 @@ On this machine the TSC tick is 0.48 ns and a back-to-back pair of reads costs 2
 
 ---
 
-## Part 2: Avellaneda-Stoikov Market Maker vs Naive Quoter
+## Part 2: Market Making Inside the Matching Engine
+
+Part 3 below scores quotes with a closed-form fill formula. This part does it the realistic way. The market maker's quotes are ordinary resting limit orders in `FastOrderBook`, and simulated traders send orders into the same book. A quote is filled only when someone actually trades against it, after the orders queued ahead of it at that price. Code: `include/OrderFlowSimulation.hpp`, `src/OrderFlowSimulation.cpp`, `sim/run_orderflow_simulation.cpp`.
+
+### 1. The simulated market
+Everything is event-driven, in continuous time. One time unit is a minute.
+
+| Participant | What it does | Source of the numbers |
+|---|---|---|
+| **Fair value** $V_t$ | Hidden arithmetic random walk, 0.5 ticks/√min. Nobody in the book sees it except informed traders. | Chosen (see *Assumptions*) |
+| **Noise traders** | Poisson limit orders placed $i = 1..10$ ticks from the opposite best quote at rate $\lambda(i) = 1.92 / i^{0.52}$ per side; Poisson market orders at $\mu = 0.94$ per side; each resting order cancels at rate $\theta(i)$ = 0.71, 0.81, 0.68, 0.56, 0.47 (then 0.47). Unit order size. | Cont, Stoikov & Talreja (2010), *A stochastic model for order book dynamics*, Table 2 |
+| **Informed traders** | Poisson arrivals (2/min). Each one compares the book with $V$ and sends a 1-lot IOC only if the best quote is at least 0.5 tick on the wrong side of $V$. They create adverse selection, and they pull the mid back towards $V$ (price discovery). | Chosen |
+| **Market maker** | Every 0.1 min it reads the book *excluding its own orders*, computes quotes, and keeps any order already at the target price (which keeps its queue position). It cancels stale ones and posts post-only orders of 2 lots. It never sees $V$. It gets a 0.2 tick/lot maker rebate. At the close it flattens its inventory with one market order into the book and pays a 0.3 tick/lot taker fee. | Fees: typical US equities maker-taker schedule at a 1 cent tick |
+
+Each session is 390 minutes after a 30 minute burn-in. Background arrivals, cancellation times and the fair-value path come from separate random streams keyed by the path seed. Two strategies run on the same seed therefore face the same exogenous flow (common random numbers), and their books then diverge naturally once their own orders change the book.
+
+### 2. Protocol: nothing is tuned on the paths it is scored on
+1. **Calibration set** (100 paths, seeds disjoint from the test set). The simulator runs with background flow only. It checks market quality, estimates $\sigma$ from 1-minute changes of the *observed* mid, and fits AS's $\lambda(\delta) = A e^{-k\delta}$ from trade prints: for a hypothetical quote $\delta$ ticks from mid, how often a print reaches it (censored exponential MLE, then a log-linear fit). The strategy is never given the true parameters.
+2. **Strategy set-up, still on the calibration set.** The simulator picks AS's $\gamma$ from a grid by mean liquidated PnL, which gives $\gamma = 0.1$. It then picks the naive quoter's half-spread parameter so that its *realised* quoted spread is closest to AS's. Tick rounding means the best match is 1.63 vs 1.74 ticks, so the naive quoter is slightly tighter.
+3. **Test set** (500 fresh paths). AS and the matched naive quoter are scored. Every figure is an ensemble statistic.
+4. **Sensitivity** (200 test paths per row). Each row changes one market assumption or one strategy input while everything from steps 1 and 2 stays frozen.
+
+### 3. Does the simulated book look like a market?
+Calibration set, background flow only (`results/orderflow/calibration_market_stats.csv`):
+
+| Statistic | Pure CST noise flow | Base market (+ fair value, informed) | Check |
+|---|---|---|---|
+| Mean spread | 1.35 ticks | 1.52 ticks | 1-3 ticks: large-tick stock ✓ |
+| Spread = 1 tick | 75% of the time | 66% | > 50% ✓ |
+| Crossed / one-sided book | 0% / 0% | 0% / 0% | ✓ |
+| Mean depth, best to best+4 (lots) | 2.13, 1.63, 1.60, 1.61, 1.60 | 1.97, 1.54, 1.57, 1.59, 1.56 | thin at the touch, flat behind |
+| Lag-1 autocorrelation of trade-price changes | −0.32 | −0.35 | negative: bid-ask bounce ✓ |
+| Mid volatility | 1.05 ticks/√min | 1.26 ticks/√min | |
+| std(mid − V) | (no V) | 2.1 ticks | mid tracks fair value ✓ |
+| Informed share of traded volume | 0% | 31% | 10-50% ✓ |
+
+`make test` also checks the event machinery directly. With market orders switched off nothing trades, so the mean number of resting orders must equal arrival rate × mean lifetime (Little's law): 32.6 simulated vs 32.8 predicted.
+
+Estimated from the calibration set and handed to AS: $\sigma$ = 1.26 ticks/√min, $A$ = 0.70/min, $k$ = 0.86/tick.
+
+![Fill intensity calibration](results/orderflow/fill_intensity.png)
+
+### 4. Results on the test set (500 paths, mean ± standard error)
+Money is in **ticks × lots**, i.e. one lot moving one tick. That unit doesn't depend on how many shares CST's "average order size" stands for.
+
+| Metric | Avellaneda-Stoikov | Naive, same spread |
+|---|---|---|
+| Quoted half-spread | 1.74 ticks | 1.63 ticks |
+| **PnL after liquidation** | **16.0 ± 0.9** | −2.4 ± 2.5 |
+| Std of PnL across paths | **20.4** | 55.5 |
+| Mean / std of PnL (per session) | **0.79** | −0.04 |
+| PnL marked to mid (no liquidation) | 21.4 ± 0.9 | 12.2 ± 2.3 |
+| Liquidation cost (spread, impact, taker fee) | 5.4 ± 0.3 | 14.6 ± 0.6 |
+| Fills per session (all 1 lot) | 48.6 | 44.9 |
+| Fills that left part of the quote resting | 90% | 88% |
+| Inventory std over the session | **1.21 lots** | 2.77 lots |
+| \|Terminal inventory\| | **2.6 lots** | 4.9 lots |
+| Max drawdown | **25.3** | 84.0 |
+| Edge at fill vs mid | 1.26 ticks/lot | 1.30 ticks/lot |
+| Markout vs mid 1 min later | 0.76 ticks/lot | 0.89 ticks/lot |
+| Markout vs mid 5 min later | 0.43 ticks/lot | 0.48 ticks/lot |
+| Edge vs true fair value at fill | **0.22 ticks/lot** | 0.06 ticks/lot |
+| Share of volume traded against informed takers | 31% | 34% |
+
+Paired difference in liquidated PnL, AS minus naive: **18.4 ± 2.3** (t = 7.9). No fixed naive spread from 0.5 to 4 ticks earns more than about 4 ± 6 (`results/orderflow/naive_sweep.csv`).
+
+![Head to head](results/orderflow/head_to_head.png)
+
+**Reading the result.**
+- **Adverse selection is real and measurable.** Both quoters capture about 1.3 ticks against the mid at the moment of the fill, but a third of that is gone a minute later and two thirds five minutes later. Against the true fair value, which the market maker never sees, the naive quoter's fills are worth almost nothing.
+- **AS's edge exists only because of adverse selection.** With informed traders switched off, AS and naive earn the same (difference −2.3 ± 3.6). That matches Part 3, where fills carry no information. With informed flow, inventory builds up exactly when informed traders are trading one way. AS's inventory skew then moves both quotes in the direction they are pushing, so it acts as a crude order-flow signal. The naive quoter holds the position into the move and pays to unwind it at the close (14.6 vs 5.4).
+- **About half of AS's profit is the maker rebate.** With no rebate and no fee, AS earns 9.2 ± 1.3 and naive −5.7 ± 3.7.
+
+![AS trajectory](results/orderflow/as_trajectory.png)
+
+### 5. Sensitivity (200 test paths per row, calibration frozen)
+
+| Scenario | AS PnL | Naive PnL | AS − naive |
+|---|---|---|---|
+| Base | 18.1 ± 1.3 | 1.8 ± 3.7 | 16.3 ± 3.5 |
+| No informed traders | 14.8 ± 1.3 | 17.1 ± 3.9 | −2.3 ± 3.6 |
+| Informed arrivals ×2 | 16.0 ± 1.5 | −4.7 ± 4.0 | 20.7 ± 3.8 |
+| **Informed order size 2** | **−13.4 ± 2.2** | −54.4 ± 3.9 | 41.0 ± 4.2 |
+| Fair-value vol ×2 | 9.0 ± 2.0 | −19.2 ± 7.2 | 28.1 ± 7.1 |
+| Noise limit-order rate ×0.5 (thinner book) | 68.9 ± 5.4 | −20.2 ± 8.0 | 89.1 ± 7.2 |
+| Noise market-order rate ×2 | 127.0 ± 2.9 | 90.9 ± 4.7 | 36.1 ± 4.8 |
+| Requote every 0.02 min (faster) | 15.4 ± 1.3 | 2.8 ± 3.5 | 12.6 ± 3.2 |
+| Requote every 0.5 min (slower) | 35.9 ± 2.0 | 12.2 ± 4.3 | 23.7 ± 4.1 |
+| No maker rebate, no taker fee | 9.2 ± 1.3 | −5.7 ± 3.7 | 14.9 ± 3.4 |
+| Quote size 1 lot / 5 lots | 18.7 / 18.0 | 1.6 / 1.4 | ≈ 17 |
+| AS given σ ×0.5 / ×2 | 10.3 / 12.7 | 1.8 | 8.5 / 10.8 |
+| AS given k ×0.5 / ×2 | 2.6 / **58.4** | 1.8 | 0.7 / 56.6 |
+| AS γ = 0.02 / 0.05 / **0.1** / 0.2 / 0.5 / 1 / 2 | 8.4 / 13.9 / **18.1** / 16.9 / 11.1 / 4.7 / 2.7 | 1.8 | |
+
+![Sensitivity](results/orderflow/sensitivity.png)
+
+What the table says:
+- **The sign of the PnL depends on the informed traders.** If each informed order is 2 lots instead of 1, both strategies lose money. AS's *relative* advantage holds in every market scenario except "no informed traders", where the two are tied.
+- **The AS spread from the calibrated $k$ is too wide for this book.** Telling AS that $k$ is twice its estimate (which tightens quotes towards the touch) triples PnL. The intensity fit counts any print at or through a price as a fill, so it ignores queue position and is not the right estimate of what a resting order experiences. This is a known gap between the AS model and a real book.
+- **Queue position is worth more than freshness here.** Requoting less often earns more, because every price change sends the order to the back of the queue. Requoting faster does not reduce adverse selection, because the market maker cannot see $V$ and only learns it from the book.
+- **$\gamma$ was not cherry-picked.** It was chosen on the calibration set ($\gamma$ = 0.1), and on the test set it is still the best value in the grid, with 0.2 close behind.
+
+### 6. Assumptions and limitations
+These are modelling choices, stated so they can be challenged:
+- **The fair-value process and the informed traders are my choices, not estimates.** Their parameters (fair-value vol 0.5, 2 arrivals/min, 1 lot, 0.5-tick edge) were chosen after trying a few settings on the calibration set. The aim was a plausible informed share of volume (31%) and tracking error (2 ticks) while keeping the CST stylised facts. The sensitivity table shows how much the conclusions move when they change. With 2-lot informed orders, passive market making loses money.
+- **CST parameters come from one stock** (Sky Perfect Communications on the Tokyo Stock Exchange). The paper does not label the unit of its rates explicitly, and I read them as per minute. All orders are one unit of "average order size".
+- **Cancellation hazard is fixed at submission.** In CST $\theta(i)$ depends on the order's *current* distance from the opposite best. Here each order draws an exponential lifetime using its distance when it was placed. This keeps the background stream independent of the book state, which common random numbers need.
+- **No latency or message queue.** The market maker acts instantly at each 0.1-minute requote, and its staleness comes only from the requote interval. Real HFT reacts in microseconds, but the model's adverse selection comes from information the market maker cannot see at any speed.
+- **Noise traders do not react to the market maker** beyond seeing its orders in the book (they place relative to the best quotes, which may be the market maker's).
+- **Single instrument, no hedging, one market maker.** There are no competing market makers, so the market maker is not undercut.
+- **Liquidation** is one market order at the close into the book as it stands. If the book cannot absorb it, which happened for 20 lots in total across the 1,000 test path-sessions, the rest is valued 5 ticks beyond the last fill.
+- **AS is used as published** with a finite horizon $T$ = the session. Its risk term $\gamma\sigma^2(T-t)$ therefore makes quotes wide early in the day and tight at the close. An infinite-horizon variant (Guéant, Lehalle & Fernandez-Tapia 2013) would be the natural next step.
+- **Not yet compared with real data.** Replaying a LOBSTER sample to check the calibration against a real order book is the obvious next step.
+
+---
+
+## Part 3: Baseline: Avellaneda-Stoikov With a Closed-Form Fill Model
+
+This is the original, much simpler simulator, kept as a baseline. It is useful because it isolates the inventory-skew effect from adverse selection and queue position.
+
 
 ### 1. Mathematical Formulation
 - **Mid-Price Process**: Arithmetic Brownian motion $dS_t = \sigma dW_t$.
@@ -135,7 +254,7 @@ These results hold inside a deliberately simple model:
 
 ---
 
-## Visualizations
+## Visualizations (Part 3 baseline)
 
 ### Naive Half-Spread Sweep vs Avellaneda-Stoikov
 ![Spread Sweep](results/spread_sweep.png)
@@ -172,9 +291,11 @@ make test
 # 3. Run the throughput & latency benchmark (3M orders, 5 repetitions)
 make benchmark
 
-# 4. Run the market making simulation (500 Monte Carlo paths + spread sweep)
-make sim
+# 4. Market making inside the matching engine (calibration, test set, sensitivity; about 1 minute)
+make orderflow
+python3 scripts/plot_orderflow.py
 
-# 5. Generate the plots in results/
+# 5. Baseline closed-form simulation (500 Monte Carlo paths + spread sweep) and its plots
+make sim
 make plot
 ```
