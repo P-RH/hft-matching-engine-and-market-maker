@@ -62,7 +62,11 @@ class FastOrderBook : public IOrderBook {
 public:
     static constexpr size_t CHUNK_SIZE = 65536; // 64K levels per chunk
 
-    explicit FastOrderBook(size_t initialChunks = 4);
+    // The ladder covers exactly [band.minPrice, band.maxPrice]. Chunks are
+    // allocated lazily the first time a price inside them is used, so memory
+    // is bounded by the band width and only touched chunks cost anything.
+    // Priced orders outside the band are rejected.
+    explicit FastOrderBook(PriceBand band = {});
     ~FastOrderBook() override = default;
 
     FastOrderBook(const FastOrderBook&) = delete;
@@ -92,9 +96,12 @@ public:
 
     void clear() override;
 
+    [[nodiscard]] const PriceBand& priceBand() const noexcept { return priceBand_; }
+    [[nodiscard]] size_t allocatedLadderChunks() const noexcept;
+
 private:
-    FastPriceLevel* getBidLevel(Price price);
-    FastPriceLevel* getAskLevel(Price price);
+    static FastPriceLevel* getLevel(std::vector<std::unique_ptr<FastPriceLevel[]>>& chunks, Price minPrice, Price price);
+    static const FastPriceLevel* findLevel(const std::vector<std::unique_ptr<FastPriceLevel[]>>& chunks, Price minPrice, Price price) noexcept;
 
     void insertActiveBidLevel(FastPriceLevel* level);
     void insertActiveAskLevel(FastPriceLevel* level);
@@ -105,7 +112,10 @@ private:
     void matchAgainstAsks(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts);
     void matchAgainstBids(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts);
 
-    // Segmented chunk ladder for pointer stability
+    PriceBand priceBand_;
+
+    // Segmented chunk ladder for pointer stability. Index = price - minPrice.
+    // A null entry is a chunk that has not been touched yet.
     std::vector<std::unique_ptr<FastPriceLevel[]>> bidChunks_;
     std::vector<std::unique_ptr<FastPriceLevel[]>> askChunks_;
 

@@ -26,7 +26,7 @@ public:
         std::list<Order>::iterator listIter;
     };
 
-    MapOrderBook();
+    explicit MapOrderBook(PriceBand band = {});
     ~MapOrderBook() override = default;
 
     OrderResult addLimitOrder(OrderId id, Side side, Price price, Quantity qty, Timestamp ts = 0) override;
@@ -51,11 +51,14 @@ public:
 
     void clear() override;
 
+    [[nodiscard]] const PriceBand& priceBand() const noexcept { return priceBand_; }
+
 private:
     std::map<Price, MapPriceLevel, std::greater<Price>> bids_;
     std::map<Price, MapPriceLevel, std::less<Price>> asks_;
     std::unordered_map<OrderId, OrderLocation> orderMap_;
     TradeListener tradeListener_;
+    PriceBand priceBand_;
 
     Quantity totalBidVolume_{0};
     Quantity totalAskVolume_{0};

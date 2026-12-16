@@ -6,6 +6,7 @@
 #include <iostream>
 #include <functional>
 #include <vector>
+#include <stdexcept>
 
 namespace lob {
 
@@ -13,6 +14,31 @@ using Price = int64_t;
 using Quantity = uint32_t;
 using OrderId = uint64_t;
 using Timestamp = uint64_t;
+
+// Order id 0 is reserved as the "no order" sentinel (FlatHashMap uses it to
+// mark empty slots). Both books reject it at the API boundary.
+inline constexpr OrderId INVALID_ORDER_ID = 0;
+
+// Inclusive range of prices (in ticks) that a book accepts for orders that
+// carry a price (LIMIT and IOC). Anything outside the band is REJECTED, the
+// way an exchange rejects orders outside its price collars. FastOrderBook
+// uses the band to size its price ladder, so memory is bounded by the band
+// width rather than by the largest price a client happens to send.
+struct PriceBand {
+    Price minPrice{1};
+    Price maxPrice{(Price{1} << 20) - 1}; // 1,048,575 ticks ($10,485.75 at 1c ticks)
+
+    [[nodiscard]] constexpr bool contains(Price p) const noexcept {
+        return p >= minPrice && p <= maxPrice;
+    }
+
+    // Throws std::invalid_argument unless 1 <= minPrice <= maxPrice.
+    constexpr void validate() const {
+        if (minPrice < 1 || maxPrice < minPrice) {
+            throw std::invalid_argument("PriceBand requires 1 <= minPrice <= maxPrice");
+        }
+    }
+};
 
 enum class Side : uint8_t {
     BUY = 0,

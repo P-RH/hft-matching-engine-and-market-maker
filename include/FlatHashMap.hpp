@@ -6,6 +6,7 @@
 #include <cstring>
 #include <utility>
 #include <stdexcept>
+#include <cassert>
 
 namespace lob {
 
@@ -50,7 +51,10 @@ public:
         return k;
     }
 
+    // EmptyKey marks free slots, so it can never be stored. Callers must
+    // reject it before inserting (the order books do, at the API boundary).
     void insert(OrderId key, Value val) {
+        assert(key != EmptyKey && "EmptyKey is reserved and cannot be inserted");
         if (size_ * 10 >= capacity_ * 7) { // 70% load factor
             grow();
         }
