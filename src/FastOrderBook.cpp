@@ -4,61 +4,46 @@
 
 namespace lob {
 
-FastOrderBook::FastOrderBook(size_t initialChunks)
-    : orderMap_(131072) {
-    bidChunks_.reserve(initialChunks + 16);
-    askChunks_.reserve(initialChunks + 16);
-    for (size_t c = 0; c < initialChunks; ++c) {
-        auto bChunk = std::make_unique<FastPriceLevel[]>(CHUNK_SIZE);
-        auto aChunk = std::make_unique<FastPriceLevel[]>(CHUNK_SIZE);
+FastOrderBook::FastOrderBook(PriceBand band)
+    : priceBand_(band), orderMap_(131072) {
+    priceBand_.validate();
+    const size_t width = static_cast<size_t>(priceBand_.maxPrice - priceBand_.minPrice) + 1;
+    const size_t numChunks = (width + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    // Only the chunk pointer table is allocated up front (8 bytes per chunk).
+    bidChunks_.resize(numChunks);
+    askChunks_.resize(numChunks);
+}
+
+FastPriceLevel* FastOrderBook::getLevel(std::vector<std::unique_ptr<FastPriceLevel[]>>& chunks, Price minPrice, Price price) {
+    // Caller guarantees price is inside the band.
+    const size_t idx = static_cast<size_t>(price - minPrice);
+    const size_t chunkIdx = idx / CHUNK_SIZE;
+    const size_t offset = idx % CHUNK_SIZE;
+
+    auto& chunk = chunks[chunkIdx];
+    if (!chunk) [[unlikely]] {
+        chunk = std::make_unique<FastPriceLevel[]>(CHUNK_SIZE);
+        const Price base = minPrice + static_cast<Price>(chunkIdx * CHUNK_SIZE);
         for (size_t o = 0; o < CHUNK_SIZE; ++o) {
-            Price p = static_cast<Price>(c * CHUNK_SIZE + o);
-            bChunk[o].price = p;
-            aChunk[o].price = p;
+            chunk[o].price = base + static_cast<Price>(o);
         }
-        bidChunks_.push_back(std::move(bChunk));
-        askChunks_.push_back(std::move(aChunk));
     }
+    return &chunk[offset];
 }
 
-FastPriceLevel* FastOrderBook::getBidLevel(Price price) {
-    if (price < 0) return nullptr;
-    size_t uPrice = static_cast<size_t>(price);
-    size_t chunkIdx = uPrice / CHUNK_SIZE;
-    size_t offset = uPrice % CHUNK_SIZE;
-
-    if (chunkIdx >= bidChunks_.size()) {
-        size_t oldSize = bidChunks_.size();
-        bidChunks_.resize(chunkIdx + 1);
-        for (size_t c = oldSize; c <= chunkIdx; ++c) {
-            auto chunk = std::make_unique<FastPriceLevel[]>(CHUNK_SIZE);
-            for (size_t o = 0; o < CHUNK_SIZE; ++o) {
-                chunk[o].price = static_cast<Price>(c * CHUNK_SIZE + o);
-            }
-            bidChunks_[c] = std::move(chunk);
-        }
-    }
-    return &bidChunks_[chunkIdx][offset];
+const FastPriceLevel* FastOrderBook::findLevel(const std::vector<std::unique_ptr<FastPriceLevel[]>>& chunks, Price minPrice, Price price) noexcept {
+    if (price < minPrice) return nullptr;
+    const size_t idx = static_cast<size_t>(price - minPrice);
+    const size_t chunkIdx = idx / CHUNK_SIZE;
+    if (chunkIdx >= chunks.size() || !chunks[chunkIdx]) return nullptr;
+    return &chunks[chunkIdx][idx % CHUNK_SIZE];
 }
 
-FastPriceLevel* FastOrderBook::getAskLevel(Price price) {
-    if (price < 0) return nullptr;
-    size_t uPrice = static_cast<size_t>(price);
-    size_t chunkIdx = uPrice / CHUNK_SIZE;
-    size_t offset = uPrice % CHUNK_SIZE;
-
-    if (chunkIdx >= askChunks_.size()) {
-        size_t oldSize = askChunks_.size();
-        askChunks_.resize(chunkIdx + 1);
-        for (size_t c = oldSize; c <= chunkIdx; ++c) {
-            auto chunk = std::make_unique<FastPriceLevel[]>(CHUNK_SIZE);
-            for (size_t o = 0; o < CHUNK_SIZE; ++o) {
-                chunk[o].price = static_cast<Price>(c * CHUNK_SIZE + o);
-            }
-            askChunks_[c] = std::move(chunk);
-        }
-    }
-    return &askChunks_[chunkIdx][offset];
+size_t FastOrderBook::allocatedLadderChunks() const noexcept {
+    size_t n = 0;
+    for (const auto& c : bidChunks_) n += (c != nullptr);
+    for (const auto& c : askChunks_) n += (c != nullptr);
+    return n;
 }
 
 void FastOrderBook::clear() {
@@ -205,18 +190,11 @@ std::optional<Price> FastOrderBook::getBestAsk() const {
 }
 
 Quantity FastOrderBook::getVolumeAtPrice(Side side, Price price) const {
-    if (price < 0) return 0;
-    size_t uPrice = static_cast<size_t>(price);
-    size_t chunkIdx = uPrice / CHUNK_SIZE;
-    size_t offset = uPrice % CHUNK_SIZE;
-
-    if (side == Side::BUY) {
-        if (chunkIdx >= bidChunks_.size()) return 0;
-        return bidChunks_[chunkIdx][offset].totalVolume;
-    } else {
-        if (chunkIdx >= askChunks_.size()) return 0;
-        return askChunks_[chunkIdx][offset].totalVolume;
-    }
+    if (!priceBand_.contains(price)) return 0;
+    const FastPriceLevel* level = (side == Side::BUY)
+        ? findLevel(bidChunks_, priceBand_.minPrice, price)
+        : findLevel(askChunks_, priceBand_.minPrice, price);
+    return level ? level->totalVolume : 0;
 }
 
 Quantity FastOrderBook::getTotalBidVolume() const {
@@ -274,7 +252,9 @@ OrderResult FastOrderBook::processOrder(OrderId id, Side side, OrderType type, P
     result.orderId = id;
     result.originalQuantity = qty;
 
-    if (qty == 0 || (type == OrderType::LIMIT && price <= 0) || (type == OrderType::IOC && price <= 0)) {
+    // Reject: reserved id 0, zero quantity, or a priced order outside the band.
+    if (id == INVALID_ORDER_ID || qty == 0 ||
+        ((type == OrderType::LIMIT || type == OrderType::IOC) && !priceBand_.contains(price))) {
         result.status = OrderStatus::REJECTED;
         return result;
     }
@@ -328,7 +308,7 @@ OrderResult FastOrderBook::processOrder(OrderId id, Side side, OrderType type, P
         order->next = nullptr;
 
         if (side == Side::BUY) {
-            FastPriceLevel* level = getBidLevel(price);
+            FastPriceLevel* level = getLevel(bidChunks_, priceBand_.minPrice, price);
             bool wasEmpty = level->empty();
             level->append(order);
             totalBidVolume_ += remainingQty;
@@ -336,7 +316,7 @@ OrderResult FastOrderBook::processOrder(OrderId id, Side side, OrderType type, P
                 insertActiveBidLevel(level);
             }
         } else {
-            FastPriceLevel* level = getAskLevel(price);
+            FastPriceLevel* level = getLevel(askChunks_, priceBand_.minPrice, price);
             bool wasEmpty = level->empty();
             level->append(order);
             totalAskVolume_ += remainingQty;
@@ -445,6 +425,11 @@ void FastOrderBook::matchAgainstBids(OrderResult& result, OrderId takerId, Price
 OrderResult FastOrderBook::cancelOrder(OrderId id, [[maybe_unused]] Timestamp ts) {
     OrderResult result;
     result.orderId = id;
+
+    if (id == INVALID_ORDER_ID) {
+        result.status = OrderStatus::REJECTED;
+        return result;
+    }
 
     Order** orderPtr = orderMap_.find(id);
     if (!orderPtr || !(*orderPtr)) {

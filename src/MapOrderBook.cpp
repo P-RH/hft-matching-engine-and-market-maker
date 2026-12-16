@@ -4,7 +4,9 @@
 
 namespace lob {
 
-MapOrderBook::MapOrderBook() = default;
+MapOrderBook::MapOrderBook(PriceBand band) : priceBand_(band) {
+    priceBand_.validate();
+}
 
 void MapOrderBook::clear() {
     bids_.clear();
@@ -88,7 +90,9 @@ OrderResult MapOrderBook::processOrder(OrderId id, Side side, OrderType type, Pr
     result.orderId = id;
     result.originalQuantity = qty;
 
-    if (qty == 0 || (type == OrderType::LIMIT && price <= 0) || (type == OrderType::IOC && price <= 0)) {
+    // Reject: reserved id 0, zero quantity, or a priced order outside the band.
+    if (id == INVALID_ORDER_ID || qty == 0 ||
+        ((type == OrderType::LIMIT || type == OrderType::IOC) && !priceBand_.contains(price))) {
         result.status = OrderStatus::REJECTED;
         return result;
     }

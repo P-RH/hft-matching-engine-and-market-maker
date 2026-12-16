@@ -4,7 +4,6 @@
 #include "Metrics.hpp"
 #include <vector>
 #include <random>
-#include <fstream>
 #include <string>
 
 namespace lob {
@@ -20,29 +19,23 @@ struct SimulationConfig {
     uint32_t seed{42};
 };
 
+// One step of a path, for plotting. Records strategies 0 ("as_*") and
+// 1 ("naive_*") of the list passed to runPath.
 struct StepRecord {
     size_t step;
     double time;
     double midPrice;
 
-    // Avellaneda-Stoikov
     double asBid;
     double asAsk;
     double asReservation;
     int64_t asInventory;
     double asPnL;
 
-    // Naive
     double naiveBid;
     double naiveAsk;
     int64_t naiveInventory;
     double naivePnL;
-};
-
-struct SimulationResult {
-    SimulationMetrics asMetrics;
-    SimulationMetrics naiveMetrics;
-    std::vector<StepRecord> trajectory;
 };
 
 class MarketSimulator {
@@ -50,14 +43,23 @@ public:
     explicit MarketSimulator(SimulationConfig config = SimulationConfig{})
         : config_(config) {}
 
-    SimulationResult runSinglePath(
-        AvellanedaStoikovMarketMaker& asMM,
-        NaiveFixedSpreadMarketMaker& naiveMM,
-        uint32_t pathSeed) const;
+    // Runs every strategy on the same simulated path. All strategies see the
+    // same price path and the same uniform draws for order arrivals (common
+    // random numbers), so differences between them come from their quotes,
+    // not from luck. Strategies are reset before the path starts.
+    std::vector<PathMetrics> runPath(
+        const std::vector<IMarketMaker*>& strategies,
+        uint32_t pathSeed,
+        std::vector<StepRecord>* trajectory = nullptr) const;
 
-    void runMonteCarlo(
-        size_t numPaths,
-        const std::string& csvOutputPath = "results/monte_carlo_results.csv") const;
+    // Runs numPaths independent paths. Result is indexed [strategy][path].
+    std::vector<std::vector<PathMetrics>> runMonteCarlo(
+        const std::vector<IMarketMaker*>& strategies,
+        size_t numPaths) const;
+
+    [[nodiscard]] uint32_t pathSeed(size_t path) const noexcept {
+        return config_.seed + static_cast<uint32_t>(path) * 1013u;
+    }
 
     void exportTrajectoryToCsv(
         const std::vector<StepRecord>& trajectory,
