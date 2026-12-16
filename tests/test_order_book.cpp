@@ -1,6 +1,12 @@
 #include "MapOrderBook.hpp"
 #include "FastOrderBook.hpp"
+#include "LevelBitmap.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <iostream>
+#include <new>
+#include <set>
 #include <cassert>
 #include <memory>
 #include <string>
@@ -9,6 +15,22 @@
 #include <functional>
 
 using namespace lob;
+
+// Count every heap allocation in this binary so tests can check that the
+// matching hot path does not allocate.
+namespace {
+std::atomic<size_t> g_allocations{0};
+}
+void* operator new(std::size_t n) {
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t n) { return ::operator new(n); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 #define ASSERT_TRUE(cond) \
     do { \
@@ -423,6 +445,83 @@ void runTestSuite(const std::string& bookName, std::function<std::unique_ptr<IOr
         std::cout << "PASSED" << std::endl;
     }
 
+    // Test 14: Average fill price is exact, not truncated
+    {
+        std::cout << "  [Test 14] Average fill price keeps fractional ticks... ";
+        auto book = factory(PriceBand{});
+        book->addLimitOrder(1, Side::SELL, 100, 3);
+        book->addLimitOrder(2, Side::SELL, 101, 1);
+        auto r = book->addMarketOrder(3, Side::BUY, 4);
+        ASSERT_EQ(r.status, OrderStatus::FILLED);
+        ASSERT_EQ(r.executedNotional, 3 * 100 + 1 * 101);
+        // Regression: integer division used to report 100 here.
+        ASSERT_TRUE(r.executedAvgPrice == 100.25);
+
+        auto none = book->addMarketOrder(4, Side::BUY, 4);
+        ASSERT_EQ(none.status, OrderStatus::CANCELLED);
+        ASSERT_EQ(none.executedNotional, 0);
+        ASSERT_TRUE(none.executedAvgPrice == 0.0);
+        std::cout << "PASSED" << std::endl;
+    }
+
+    // Test 15: Order ids can never be reused within a session
+    {
+        std::cout << "  [Test 15] Order ids are unique per session (no reuse after fill/cancel)... ";
+        auto book = factory(PriceBand{});
+        ASSERT_EQ(book->addLimitOrder(10, Side::SELL, 100, 5).status, OrderStatus::NEW);
+        ASSERT_EQ(book->addMarketOrder(11, Side::BUY, 5).status, OrderStatus::FILLED); // fills 10
+        ASSERT_EQ(book->addLimitOrder(12, Side::BUY, 90, 5).status, OrderStatus::NEW);
+        ASSERT_EQ(book->cancelOrder(12).status, OrderStatus::CANCELLED);
+        ASSERT_EQ(book->addIOCOrder(13, Side::BUY, 90, 5).status, OrderStatus::CANCELLED);
+
+        // Regression: each of these ids used to be accepted again once its
+        // order had left the book.
+        ASSERT_EQ(book->addLimitOrder(10, Side::BUY, 90, 1).status, OrderStatus::REJECTED); // filled maker
+        ASSERT_EQ(book->addLimitOrder(11, Side::BUY, 90, 1).status, OrderStatus::REJECTED); // market taker
+        ASSERT_EQ(book->addLimitOrder(12, Side::BUY, 90, 1).status, OrderStatus::REJECTED); // cancelled
+        ASSERT_EQ(book->addMarketOrder(13, Side::BUY, 1).status, OrderStatus::REJECTED);    // IOC
+        ASSERT_EQ(book->addIOCOrder(5, Side::BUY, 90, 1).status, OrderStatus::REJECTED);    // never used, but below the last id
+        ASSERT_EQ(book->getOrderCount(), 0u);
+
+        // A rejected order does not use up its id.
+        ASSERT_EQ(book->addLimitOrder(20, Side::BUY, 90, 0).status, OrderStatus::REJECTED);
+        ASSERT_EQ(book->addLimitOrder(20, Side::BUY, 90, 1).status, OrderStatus::NEW);
+        ASSERT_EQ(book->addLimitOrder(20, Side::BUY, 91, 1).status, OrderStatus::REJECTED); // duplicate of a resting order
+        ASSERT_EQ(book->getVolumeAtPrice(Side::BUY, 90), 1u);
+
+        // clear() starts a new session.
+        book->clear();
+        ASSERT_EQ(book->addLimitOrder(1, Side::BUY, 90, 1).status, OrderStatus::NEW);
+        std::cout << "PASSED" << std::endl;
+    }
+
+    // Test 16: One order sweeping more makers than the initial fill buffer
+    {
+        std::cout << "  [Test 16] Fill report for a sweep of 5,000 makers... ";
+        auto book = factory(PriceBand{});
+        constexpr OrderId kMakers = 5000;
+        for (OrderId i = 1; i <= kMakers; ++i) {
+            book->addLimitOrder(i, Side::BUY, 10000 - static_cast<Price>(i % 50), 2);
+        }
+        auto r = book->addMarketOrder(kMakers + 1, Side::SELL, 2 * kMakers);
+        ASSERT_EQ(r.status, OrderStatus::FILLED);
+        ASSERT_EQ(r.trades.size(), static_cast<size_t>(kMakers));
+        int64_t notional = 0;
+        for (size_t t = 0; t < r.trades.size(); ++t) {
+            notional += r.trades[t].price * r.trades[t].quantity;
+            if (t > 0) ASSERT_TRUE(r.trades[t].price <= r.trades[t - 1].price); // best price first
+        }
+        ASSERT_EQ(notional, r.executedNotional);
+        ASSERT_EQ(book->getOrderCount(), 0u);
+
+        // The view is replaced by the next call on the book.
+        book->addLimitOrder(kMakers + 2, Side::BUY, 10000, 1);
+        auto r2 = book->addMarketOrder(kMakers + 3, Side::SELL, 1);
+        ASSERT_EQ(r2.trades.size(), 1u);
+        ASSERT_EQ(r2.trades[0].makerOrderId, kMakers + 2);
+        std::cout << "PASSED" << std::endl;
+    }
+
     std::cout << ">>> All tests passed for " << bookName << "!\n" << std::endl;
 }
 
@@ -444,52 +543,181 @@ void testFastOrderBookLadderMemoryIsBounded() {
     std::cout << "PASSED" << std::endl;
 }
 
-// Random order flow (including id 0, reused ids and out-of-band prices) must
-// produce identical results in both books.
-void testDifferentialRandomFlow() {
-    std::cout << "  [Diff] MapOrderBook vs FastOrderBook on random flow... ";
-    PriceBand band{.minPrice = 900, .maxPrice = 1100};
+// Random order flow must produce identical results in both books. Most new
+// orders take the next id; some reuse an old id or send id 0 (both must be
+// rejected), and cancels target random ids, live or not.
+void testDifferentialRandomFlow(const char* name, PriceBand band, Price lo, Price hi, int messages, uint64_t seed) {
+    std::cout << "  [Diff] MapOrderBook vs FastOrderBook, " << name << "... ";
     MapOrderBook ref(band);
     FastOrderBook fast(band);
-    std::mt19937_64 rng(7);
+    std::mt19937_64 rng(seed);
     std::uniform_int_distribution<int> kind(0, 99);
-    std::uniform_int_distribution<Price> price(880, 1120);
+    std::uniform_int_distribution<Price> price(lo, hi);
     std::uniform_int_distribution<Quantity> qty(1, 20);
-    std::uniform_int_distribution<OrderId> id(0, 3000);
-    for (int i = 0; i < 200000; ++i) {
+    OrderId nextId = 1;
+    auto newId = [&]() -> OrderId {
+        const int r = kind(rng);
+        if (r < 4) return INVALID_ORDER_ID;
+        if (r < 12) return std::uniform_int_distribution<OrderId>(1, nextId)(rng); // reused or stale
+        return nextId++;
+    };
+    for (int i = 0; i < messages; ++i) {
         const int k = kind(rng);
         const Side side = (rng() & 1) ? Side::BUY : Side::SELL;
-        const OrderId oid = id(rng);
         OrderResult a, b;
+        std::vector<Trade> aTrades;
         if (k < 55) {
+            const OrderId oid = newId();
             const Price p = price(rng); const Quantity q = qty(rng);
-            a = ref.addLimitOrder(oid, side, p, q); b = fast.addLimitOrder(oid, side, p, q);
+            a = ref.addLimitOrder(oid, side, p, q);
+            aTrades.assign(a.trades.begin(), a.trades.end());
+            b = fast.addLimitOrder(oid, side, p, q);
         } else if (k < 85) {
-            a = ref.cancelOrder(oid); b = fast.cancelOrder(oid);
+            const OrderId oid = std::uniform_int_distribution<OrderId>(0, nextId + 5)(rng);
+            a = ref.cancelOrder(oid);
+            b = fast.cancelOrder(oid);
         } else if (k < 93) {
+            const OrderId oid = newId();
             const Quantity q = qty(rng);
-            a = ref.addMarketOrder(oid, side, q); b = fast.addMarketOrder(oid, side, q);
+            a = ref.addMarketOrder(oid, side, q);
+            aTrades.assign(a.trades.begin(), a.trades.end());
+            b = fast.addMarketOrder(oid, side, q);
         } else {
+            const OrderId oid = newId();
             const Price p = price(rng); const Quantity q = qty(rng);
-            a = ref.addIOCOrder(oid, side, p, q); b = fast.addIOCOrder(oid, side, p, q);
+            a = ref.addIOCOrder(oid, side, p, q);
+            aTrades.assign(a.trades.begin(), a.trades.end());
+            b = fast.addIOCOrder(oid, side, p, q);
         }
         ASSERT_EQ(a.status, b.status);
         ASSERT_EQ(a.filledQuantity, b.filledQuantity);
-        ASSERT_EQ(a.trades.size(), b.trades.size());
-        for (size_t t = 0; t < a.trades.size(); ++t) {
-            ASSERT_EQ(a.trades[t].makerOrderId, b.trades[t].makerOrderId);
-            ASSERT_EQ(a.trades[t].price, b.trades[t].price);
-            ASSERT_EQ(a.trades[t].quantity, b.trades[t].quantity);
+        ASSERT_EQ(a.executedNotional, b.executedNotional);
+        ASSERT_EQ(aTrades.size(), b.trades.size());
+        for (size_t t = 0; t < aTrades.size(); ++t) {
+            ASSERT_EQ(aTrades[t].makerOrderId, b.trades[t].makerOrderId);
+            ASSERT_EQ(aTrades[t].price, b.trades[t].price);
+            ASSERT_EQ(aTrades[t].quantity, b.trades[t].quantity);
         }
         ASSERT_EQ(ref.getOrderCount(), fast.getOrderCount());
         ASSERT_EQ(ref.getTotalBidVolume(), fast.getTotalBidVolume());
         ASSERT_EQ(ref.getTotalAskVolume(), fast.getTotalAskVolume());
         ASSERT_TRUE(ref.getBestBid() == fast.getBestBid());
         ASSERT_TRUE(ref.getBestAsk() == fast.getBestAsk());
+        if (i % 1000 == 0) {
+            ASSERT_TRUE(ref.getBidDepth(100000) == fast.getBidDepth(100000));
+            ASSERT_TRUE(ref.getAskDepth(100000) == fast.getAskDepth(100000));
+        }
     }
-    ASSERT_TRUE(ref.getBidDepth(1000) == fast.getBidDepth(1000));
-    ASSERT_TRUE(ref.getAskDepth(1000) == fast.getAskDepth(1000));
+    ASSERT_TRUE(ref.getBidDepth(100000) == fast.getBidDepth(100000));
+    ASSERT_TRUE(ref.getAskDepth(100000) == fast.getAskDepth(100000));
+    std::cout << "PASSED (" << fast.getOrderCount() << " resting at end)" << std::endl;
+}
+
+// LevelBitmap against std::set on random set/reset sequences and sizes that
+// straddle word boundaries.
+void testLevelBitmap() {
+    std::cout << "  [Bitmap] LevelBitmap findNext/findPrev vs std::set... ";
+    std::mt19937_64 rng(11);
+    for (size_t size : {size_t{1}, size_t{63}, size_t{64}, size_t{65}, size_t{4096}, size_t{4097}, size_t{262145}, size_t{1} << 20}) {
+        LevelBitmap bm(size);
+        std::set<size_t> ref;
+        std::uniform_int_distribution<size_t> idx(0, size - 1);
+        ASSERT_TRUE(!bm.any());
+        ASSERT_EQ(bm.findNext(0), LevelBitmap::npos);
+        ASSERT_EQ(bm.findPrev(size - 1), LevelBitmap::npos);
+        for (int i = 0; i < 20000; ++i) {
+            const size_t k = idx(rng);
+            if (rng() % 3 == 0) { bm.reset(k); ref.erase(k); } else { bm.set(k); ref.insert(k); }
+            const size_t q = idx(rng);
+            auto it = ref.lower_bound(q);
+            ASSERT_EQ(bm.findNext(q), it == ref.end() ? LevelBitmap::npos : *it);
+            auto jt = ref.upper_bound(q);
+            ASSERT_EQ(bm.findPrev(q), jt == ref.begin() ? LevelBitmap::npos : *std::prev(jt));
+            ASSERT_EQ(bm.test(q), ref.count(q) == 1);
+            ASSERT_EQ(bm.any(), !ref.empty());
+        }
+        // Edges of the range.
+        bm.set(0); bm.set(size - 1);
+        ASSERT_EQ(bm.findNext(0), 0u);
+        ASSERT_EQ(bm.findPrev(size - 1), size - 1);
+        ASSERT_EQ(bm.findPrev(size + 100), size - 1);
+        ASSERT_EQ(bm.findNext(size), LevelBitmap::npos);
+    }
     std::cout << "PASSED" << std::endl;
+}
+
+// Opening levels far behind the best price used to walk every active level.
+// Levels opened in random order must still come out sorted.
+void testFastOrderBookDeepLevelOrdering() {
+    std::cout << "  [Fast] 20,000 levels opened in random order stay sorted... ";
+    FastOrderBook book;
+    std::vector<Price> prices;
+    for (Price p = 0; p < 20000; ++p) prices.push_back(p);
+    std::shuffle(prices.begin(), prices.end(), std::mt19937_64(3));
+    OrderId id = 1;
+    for (Price p : prices) {
+        ASSERT_EQ(book.addLimitOrder(id++, Side::BUY, 100000 - p, 1).status, OrderStatus::NEW);
+        ASSERT_EQ(book.addLimitOrder(id++, Side::SELL, 100001 + p, 1).status, OrderStatus::NEW);
+    }
+    const auto bids = book.getBidDepth(30000);
+    const auto asks = book.getAskDepth(30000);
+    ASSERT_EQ(bids.size(), 20000u);
+    ASSERT_EQ(asks.size(), 20000u);
+    for (size_t i = 0; i < bids.size(); ++i) {
+        ASSERT_EQ(bids[i].first, 100000 - static_cast<Price>(i));
+        ASSERT_EQ(asks[i].first, 100001 + static_cast<Price>(i));
+    }
+    // Sweep half of each side and check the new best prices.
+    ASSERT_EQ(book.addMarketOrder(id++, Side::SELL, 10000).filledQuantity, 10000u);
+    ASSERT_EQ(book.addMarketOrder(id++, Side::BUY, 10000).filledQuantity, 10000u);
+    ASSERT_EQ(book.getBestBid().value(), 90000);
+    ASSERT_EQ(book.getBestAsk().value(), 110001);
+    std::cout << "PASSED" << std::endl;
+}
+
+// After warm-up, FastOrderBook must not touch the heap while matching:
+// orders come from the pool, fills go to the reused buffer, and the hash map
+// and ladder chunks are already sized.
+void testFastOrderBookSteadyStateDoesNotAllocate() {
+    std::cout << "  [Fast] No heap allocation on the hot path after warm-up... ";
+    FastOrderBook book(PriceBand{.minPrice = 1, .maxPrice = 100000});
+    std::mt19937_64 rng(5);
+    std::uniform_int_distribution<int> kind(0, 99);
+    std::uniform_int_distribution<Price> offset(1, 300);
+    std::uniform_int_distribution<Quantity> qty(1, 50);
+    OrderId nextId = 1;
+    std::vector<OrderId> live;
+    live.reserve(1 << 20);
+    auto step = [&]() {
+        const int k = kind(rng);
+        const Side side = (rng() & 1) ? Side::BUY : Side::SELL;
+        const Price mid = 50000;
+        if (k < 50) {
+            const OrderId oid = nextId++;
+            const Price p = side == Side::BUY ? mid - offset(rng) + 5 : mid + offset(rng) - 5; // some cross
+            const auto r = book.addLimitOrder(oid, side, p, qty(rng));
+            if (r.status == OrderStatus::NEW || r.status == OrderStatus::PARTIALLY_FILLED) live.push_back(oid);
+        } else if (k < 90 && !live.empty()) {
+            const size_t i = std::uniform_int_distribution<size_t>(0, live.size() - 1)(rng);
+            book.cancelOrder(live[i]);
+            live[i] = live.back();
+            live.pop_back();
+        } else {
+            book.addMarketOrder(nextId++, side, qty(rng));
+        }
+    };
+    {   // The counter itself must see allocations, or the check below is vacuous.
+        const size_t c0 = g_allocations.load();
+        auto* probe = new std::vector<int>(16);
+        delete probe;
+        ASSERT_TRUE(g_allocations.load() >= c0 + 2);
+    }
+    for (int i = 0; i < 100000; ++i) step();
+    const size_t before = g_allocations.load();
+    for (int i = 0; i < 200000; ++i) step();
+    const size_t during = g_allocations.load() - before;
+    ASSERT_EQ(during, 0u);
+    std::cout << "PASSED (" << book.getOrderCount() << " resting)" << std::endl;
 }
 
 int main() {
@@ -507,7 +735,11 @@ int main() {
     std::cout << "Running cross-implementation tests" << std::endl;
     std::cout << "========================================" << std::endl;
     testFastOrderBookLadderMemoryIsBounded();
-    testDifferentialRandomFlow();
+    testDifferentialRandomFlow("narrow band, dense levels", PriceBand{.minPrice = 900, .maxPrice = 1100}, 880, 1120, 200000, 7);
+    testDifferentialRandomFlow("wide band, sparse deep levels", PriceBand{.minPrice = 1, .maxPrice = 1'000'000}, 1, 1'000'000, 200000, 9);
+    testLevelBitmap();
+    testFastOrderBookDeepLevelOrdering();
+    testFastOrderBookSteadyStateDoesNotAllocate();
 
     std::cout << "=====================================================" << std::endl;
     std::cout << "All test suites passed." << std::endl;

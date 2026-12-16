@@ -4,6 +4,7 @@
 #include "Order.hpp"
 #include "MemoryPool.hpp"
 #include "FlatHashMap.hpp"
+#include "LevelBitmap.hpp"
 #include <vector>
 #include <memory>
 #include <optional>
@@ -61,11 +62,17 @@ struct FastPriceLevel {
 class FastOrderBook : public IOrderBook {
 public:
     static constexpr size_t CHUNK_SIZE = 65536; // 64K levels per chunk
+    // Widest band accepted: 2^28 ticks. The occupancy bitmaps cost one bit per
+    // tick per side (32 MB each at this width, 128 KB for the default band).
+    static constexpr Price MAX_BAND_WIDTH = Price{1} << 28;
+    // Fill buffer capacity reserved at construction (see OrderResult::trades).
+    static constexpr size_t INITIAL_FILL_CAPACITY = 1024;
 
     // The ladder covers exactly [band.minPrice, band.maxPrice]. Chunks are
     // allocated lazily the first time a price inside them is used, so memory
     // is bounded by the band width and only touched chunks cost anything.
-    // Priced orders outside the band are rejected.
+    // Priced orders outside the band are rejected. Throws std::invalid_argument
+    // if the band is invalid or wider than MAX_BAND_WIDTH.
     explicit FastOrderBook(PriceBand band = {});
     ~FastOrderBook() override = default;
 
@@ -103,14 +110,20 @@ private:
     static FastPriceLevel* getLevel(std::vector<std::unique_ptr<FastPriceLevel[]>>& chunks, Price minPrice, Price price);
     static const FastPriceLevel* findLevel(const std::vector<std::unique_ptr<FastPriceLevel[]>>& chunks, Price minPrice, Price price) noexcept;
 
+    [[nodiscard]] size_t ladderIndex(Price price) const noexcept {
+        return static_cast<size_t>(price - priceBand_.minPrice);
+    }
+    FastPriceLevel* bidLevelAt(size_t idx) noexcept;
+    FastPriceLevel* askLevelAt(size_t idx) noexcept;
+
     void insertActiveBidLevel(FastPriceLevel* level);
     void insertActiveAskLevel(FastPriceLevel* level);
     void removeActiveBidLevel(FastPriceLevel* level);
     void removeActiveAskLevel(FastPriceLevel* level);
 
     OrderResult processOrder(OrderId id, Side side, OrderType type, Price price, Quantity qty, Timestamp ts);
-    void matchAgainstAsks(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts);
-    void matchAgainstBids(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts);
+    void matchAgainstAsks(OrderId takerId, Price takerPrice, Quantity& remainingQty, int64_t& notional, OrderType type, Timestamp ts);
+    void matchAgainstBids(OrderId takerId, Price takerPrice, Quantity& remainingQty, int64_t& notional, OrderType type, Timestamp ts);
 
     PriceBand priceBand_;
 
@@ -118,6 +131,12 @@ private:
     // A null entry is a chunk that has not been touched yet.
     std::vector<std::unique_ptr<FastPriceLevel[]>> bidChunks_;
     std::vector<std::unique_ptr<FastPriceLevel[]>> askChunks_;
+
+    // One bit per ladder index, set while that level has resting orders. Used
+    // to find a new level's neighbours in O(log64 N) instead of walking the
+    // active list (which made opening a deep level O(levels)).
+    LevelBitmap bidOccupied_;
+    LevelBitmap askOccupied_;
 
     // Heads of active sorted doubly linked list of price levels
     FastPriceLevel* bestBidLevel_{nullptr}; // Head of descending bid levels
@@ -130,6 +149,12 @@ private:
     FlatHashMap<Order*> orderMap_;
 
     TradeListener tradeListener_;
+
+    // Reused for every call; OrderResult::trades points into it.
+    std::vector<Trade> fills_;
+
+    // Highest id accepted this session; new ids must be greater (see Common.hpp).
+    OrderId lastAcceptedId_{INVALID_ORDER_ID};
 
     Quantity totalBidVolume_{0};
     Quantity totalAskVolume_{0};

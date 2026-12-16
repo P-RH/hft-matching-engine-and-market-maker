@@ -63,9 +63,14 @@ private:
     Quantity totalBidVolume_{0};
     Quantity totalAskVolume_{0};
 
+    // Reused for every call; OrderResult::trades points into it.
+    std::vector<Trade> fills_;
+    // Highest id accepted this session; new ids must be greater (see Common.hpp).
+    OrderId lastAcceptedId_{INVALID_ORDER_ID};
+
     OrderResult processOrder(OrderId id, Side side, OrderType type, Price price, Quantity qty, Timestamp ts);
-    void matchAgainstBids(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts);
-    void matchAgainstAsks(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts);
+    void matchAgainstBids(OrderId takerId, Price takerPrice, Quantity& remainingQty, int64_t& notional, OrderType type, Timestamp ts);
+    void matchAgainstAsks(OrderId takerId, Price takerPrice, Quantity& remainingQty, int64_t& notional, OrderType type, Timestamp ts);
 };
 
 } // namespace lob

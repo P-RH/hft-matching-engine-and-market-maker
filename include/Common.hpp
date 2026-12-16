@@ -6,6 +6,7 @@
 #include <iostream>
 #include <functional>
 #include <vector>
+#include <span>
 #include <stdexcept>
 
 namespace lob {
@@ -17,6 +18,14 @@ using Timestamp = uint64_t;
 
 // Order id 0 is reserved as the "no order" sentinel (FlatHashMap uses it to
 // mark empty slots). Both books reject it at the API boundary.
+//
+// Order ids must also be strictly increasing within a book session (from
+// construction or the last clear()). Any new order whose id is not greater
+// than the last accepted id is REJECTED, so an id can never be reused, even
+// after its order has filled or been cancelled. This is how exchange-assigned
+// order reference numbers work (e.g. NASDAQ ITCH); a gateway that receives
+// arbitrary client order ids would map them to such sequence numbers. It
+// costs one comparison and no memory, unlike remembering every id ever seen.
 inline constexpr OrderId INVALID_ORDER_ID = 0;
 
 // Inclusive range of prices (in ticks) that a book accepts for orders that
@@ -110,14 +119,22 @@ struct Trade {
     Side takerSide{Side::BUY};
 };
 
+// Execution report for one call into a book.
+//
+// `trades` is a view into a fill buffer owned by the book, so reporting fills
+// does not allocate. The view is valid until the next call that modifies the
+// same book (add*, cancelOrder, clear); copy the trades out first if you need
+// them longer. The buffer is reserved up front and only grows when a single
+// order fills against more resting orders than any order before it.
 struct OrderResult {
     OrderStatus status{OrderStatus::REJECTED};
     OrderId orderId{0};
     Quantity originalQuantity{0};
     Quantity filledQuantity{0};
     Quantity remainingQuantity{0};
-    Price executedAvgPrice{0};
-    std::vector<Trade> trades;
+    int64_t executedNotional{0};   // sum of price * quantity over all fills, exact
+    double executedAvgPrice{0.0};  // executedNotional / filledQuantity, 0 if nothing filled
+    std::span<const Trade> trades;
 };
 
 // Callback signature for trade listener
