@@ -62,22 +62,57 @@ struct LatencyStats {
     }
 };
 
-// Throughput over repeated, untimed-per-operation runs.
+// Summary of a statistic measured over several independent runs: median,
+// mean, sample standard deviation, coefficient of variation and range.
+struct RunStats {
+    std::vector<double> runs;
+    double median{0.0};
+    double mean{0.0};
+    double stddev{0.0}; // sample std (n - 1); 0 for a single run
+    double min{0.0};
+    double max{0.0};
+
+    [[nodiscard]] double cv() const noexcept { return mean != 0.0 ? stddev / mean : 0.0; }
+
+    static RunStats calculate(std::vector<double> values) {
+        RunStats s;
+        s.runs = values;
+        if (values.empty()) return s;
+        std::sort(values.begin(), values.end());
+        const size_t n = values.size();
+        s.min = values.front();
+        s.max = values.back();
+        s.median = (n % 2) ? values[n / 2] : 0.5 * (values[n / 2 - 1] + values[n / 2]);
+        s.mean = std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(n);
+        if (n > 1) {
+            double ss = 0.0;
+            for (double v : values) ss += (v - s.mean) * (v - s.mean);
+            s.stddev = std::sqrt(ss / static_cast<double>(n - 1));
+        }
+        return s;
+    }
+};
+
+// Throughput over repeated, untimed-per-operation runs (Mops/s).
 struct ThroughputStats {
     std::vector<double> mopsPerRun;
     double medianMops{0.0};
     double minMops{0.0};
     double maxMops{0.0};
+    double meanMops{0.0};
+    double stddevMops{0.0};
+
+    [[nodiscard]] double cv() const noexcept { return meanMops != 0.0 ? stddevMops / meanMops : 0.0; }
 
     static ThroughputStats calculate(std::vector<double> runs) {
+        const RunStats r = RunStats::calculate(std::move(runs));
         ThroughputStats s;
-        s.mopsPerRun = runs;
-        if (runs.empty()) return s;
-        std::sort(runs.begin(), runs.end());
-        s.minMops = runs.front();
-        s.maxMops = runs.back();
-        const size_t n = runs.size();
-        s.medianMops = (n % 2) ? runs[n / 2] : 0.5 * (runs[n / 2 - 1] + runs[n / 2]);
+        s.mopsPerRun = r.runs;
+        s.medianMops = r.median;
+        s.minMops = r.min;
+        s.maxMops = r.max;
+        s.meanMops = r.mean;
+        s.stddevMops = r.stddev;
         return s;
     }
 };

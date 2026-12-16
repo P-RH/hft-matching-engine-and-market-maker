@@ -4,14 +4,26 @@
 
 namespace lob {
 
+namespace {
+PriceBand validatedBand(PriceBand band) {
+    band.validate();
+    if (band.maxPrice - band.minPrice >= FastOrderBook::MAX_BAND_WIDTH) {
+        throw std::invalid_argument("FastOrderBook price band is wider than MAX_BAND_WIDTH");
+    }
+    return band;
+}
+} // namespace
+
 FastOrderBook::FastOrderBook(PriceBand band)
-    : priceBand_(band), orderMap_(131072) {
-    priceBand_.validate();
+    : priceBand_(validatedBand(band)), orderMap_(131072) {
     const size_t width = static_cast<size_t>(priceBand_.maxPrice - priceBand_.minPrice) + 1;
     const size_t numChunks = (width + CHUNK_SIZE - 1) / CHUNK_SIZE;
     // Only the chunk pointer table is allocated up front (8 bytes per chunk).
     bidChunks_.resize(numChunks);
     askChunks_.resize(numChunks);
+    bidOccupied_.resize(width);
+    askOccupied_.resize(width);
+    fills_.reserve(INITIAL_FILL_CAPACITY);
 }
 
 FastPriceLevel* FastOrderBook::getLevel(std::vector<std::unique_ptr<FastPriceLevel[]>>& chunks, Price minPrice, Price price) {
@@ -59,6 +71,7 @@ void FastOrderBook::clear() {
         currBid->tail = nullptr;
         currBid->totalVolume = 0;
         currBid->orderCount = 0;
+        bidOccupied_.reset(ladderIndex(currBid->price));
         FastPriceLevel* nextLevel = currBid->nextActive;
         currBid->prevActive = nullptr;
         currBid->nextActive = nullptr;
@@ -78,6 +91,7 @@ void FastOrderBook::clear() {
         currAsk->tail = nullptr;
         currAsk->totalVolume = 0;
         currAsk->orderCount = 0;
+        askOccupied_.reset(ladderIndex(currAsk->price));
         FastPriceLevel* nextLevel = currAsk->nextActive;
         currAsk->prevActive = nullptr;
         currAsk->nextActive = nullptr;
@@ -89,64 +103,55 @@ void FastOrderBook::clear() {
     orderPool_.reset();
     totalBidVolume_ = 0;
     totalAskVolume_ = 0;
+    fills_.clear();
+    lastAcceptedId_ = INVALID_ORDER_ID;
 }
 
-void FastOrderBook::insertActiveBidLevel(FastPriceLevel* level) {
-    if (!bestBidLevel_) {
-        level->prevActive = nullptr;
-        level->nextActive = nullptr;
-        bestBidLevel_ = level;
-        return;
-    }
+FastPriceLevel* FastOrderBook::bidLevelAt(size_t idx) noexcept {
+    return &bidChunks_[idx / CHUNK_SIZE][idx % CHUNK_SIZE];
+}
 
-    if (level->price > bestBidLevel_->price) {
+FastPriceLevel* FastOrderBook::askLevelAt(size_t idx) noexcept {
+    return &askChunks_[idx / CHUNK_SIZE][idx % CHUNK_SIZE];
+}
+
+// Active levels form a doubly linked list sorted best-first. A new level is
+// linked directly after its nearest better neighbour, which the occupancy
+// bitmap finds in O(log64 N) however many levels are active.
+void FastOrderBook::insertActiveBidLevel(FastPriceLevel* level) {
+    const size_t idx = ladderIndex(level->price);
+    const size_t better = bidOccupied_.findNext(idx + 1); // lowest active bid above this price
+    if (better == LevelBitmap::npos) {
         level->prevActive = nullptr;
         level->nextActive = bestBidLevel_;
-        bestBidLevel_->prevActive = level;
+        if (bestBidLevel_) bestBidLevel_->prevActive = level;
         bestBidLevel_ = level;
-        return;
+    } else {
+        FastPriceLevel* prev = bidLevelAt(better);
+        level->prevActive = prev;
+        level->nextActive = prev->nextActive;
+        if (prev->nextActive) prev->nextActive->prevActive = level;
+        prev->nextActive = level;
     }
-
-    FastPriceLevel* curr = bestBidLevel_;
-    while (curr->nextActive && curr->nextActive->price > level->price) {
-        curr = curr->nextActive;
-    }
-
-    level->nextActive = curr->nextActive;
-    level->prevActive = curr;
-    if (curr->nextActive) {
-        curr->nextActive->prevActive = level;
-    }
-    curr->nextActive = level;
+    bidOccupied_.set(idx);
 }
 
 void FastOrderBook::insertActiveAskLevel(FastPriceLevel* level) {
-    if (!bestAskLevel_) {
-        level->prevActive = nullptr;
-        level->nextActive = nullptr;
-        bestAskLevel_ = level;
-        return;
-    }
-
-    if (level->price < bestAskLevel_->price) {
+    const size_t idx = ladderIndex(level->price);
+    const size_t better = idx == 0 ? LevelBitmap::npos : askOccupied_.findPrev(idx - 1); // highest active ask below
+    if (better == LevelBitmap::npos) {
         level->prevActive = nullptr;
         level->nextActive = bestAskLevel_;
-        bestAskLevel_->prevActive = level;
+        if (bestAskLevel_) bestAskLevel_->prevActive = level;
         bestAskLevel_ = level;
-        return;
+    } else {
+        FastPriceLevel* prev = askLevelAt(better);
+        level->prevActive = prev;
+        level->nextActive = prev->nextActive;
+        if (prev->nextActive) prev->nextActive->prevActive = level;
+        prev->nextActive = level;
     }
-
-    FastPriceLevel* curr = bestAskLevel_;
-    while (curr->nextActive && curr->nextActive->price < level->price) {
-        curr = curr->nextActive;
-    }
-
-    level->nextActive = curr->nextActive;
-    level->prevActive = curr;
-    if (curr->nextActive) {
-        curr->nextActive->prevActive = level;
-    }
-    curr->nextActive = level;
+    askOccupied_.set(idx);
 }
 
 void FastOrderBook::removeActiveBidLevel(FastPriceLevel* level) {
@@ -160,6 +165,7 @@ void FastOrderBook::removeActiveBidLevel(FastPriceLevel* level) {
     }
     level->prevActive = nullptr;
     level->nextActive = nullptr;
+    bidOccupied_.reset(ladderIndex(level->price));
 }
 
 void FastOrderBook::removeActiveAskLevel(FastPriceLevel* level) {
@@ -173,6 +179,7 @@ void FastOrderBook::removeActiveAskLevel(FastPriceLevel* level) {
     }
     level->prevActive = nullptr;
     level->nextActive = nullptr;
+    askOccupied_.reset(ladderIndex(level->price));
 }
 
 bool FastOrderBook::hasOrder(OrderId id) const {
@@ -251,6 +258,7 @@ OrderResult FastOrderBook::processOrder(OrderId id, Side side, OrderType type, P
     OrderResult result;
     result.orderId = id;
     result.originalQuantity = qty;
+    fills_.clear();
 
     // Reject: reserved id 0, zero quantity, or a priced order outside the band.
     if (id == INVALID_ORDER_ID || qty == 0 ||
@@ -259,28 +267,29 @@ OrderResult FastOrderBook::processOrder(OrderId id, Side side, OrderType type, P
         return result;
     }
 
-    if (orderMap_.find(id) != nullptr) {
+    // Ids must increase (see Common.hpp). This also rejects every duplicate of
+    // a resting order, since a resting order's id is <= lastAcceptedId_.
+    if (id <= lastAcceptedId_) {
         result.status = OrderStatus::REJECTED;
         return result;
     }
+    lastAcceptedId_ = id;
 
     Quantity remainingQty = qty;
-    int64_t totalExecutedNotional = 0;
+    int64_t notional = 0;
 
     if (side == Side::BUY) {
-        matchAgainstAsks(result, id, price, remainingQty, type, ts);
+        matchAgainstAsks(id, price, remainingQty, notional, type, ts);
     } else {
-        matchAgainstBids(result, id, price, remainingQty, type, ts);
+        matchAgainstBids(id, price, remainingQty, notional, type, ts);
     }
 
     result.filledQuantity = qty - remainingQty;
     result.remainingQuantity = remainingQty;
-
-    for (const auto& tr : result.trades) {
-        totalExecutedNotional += static_cast<int64_t>(tr.price) * tr.quantity;
-    }
+    result.executedNotional = notional;
+    result.trades = std::span<const Trade>(fills_.data(), fills_.size());
     if (result.filledQuantity > 0) {
-        result.executedAvgPrice = totalExecutedNotional / result.filledQuantity;
+        result.executedAvgPrice = static_cast<double>(notional) / static_cast<double>(result.filledQuantity);
     }
 
     if (remainingQty == 0) {
@@ -330,7 +339,7 @@ OrderResult FastOrderBook::processOrder(OrderId id, Side side, OrderType type, P
     return result;
 }
 
-void FastOrderBook::matchAgainstAsks(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts) {
+void FastOrderBook::matchAgainstAsks(OrderId takerId, Price takerPrice, Quantity& remainingQty, int64_t& notional, OrderType type, Timestamp ts) {
     while (remainingQty > 0 && bestAskLevel_ != nullptr) {
         FastPriceLevel* bestAsk = bestAskLevel_;
         if (type != OrderType::MARKET && bestAsk->price > takerPrice) {
@@ -349,7 +358,8 @@ void FastOrderBook::matchAgainstAsks(OrderResult& result, OrderId takerId, Price
                 .timestamp = ts,
                 .takerSide = Side::BUY
             };
-            result.trades.push_back(trade);
+            fills_.push_back(trade);
+            notional += static_cast<int64_t>(trade.price) * matchQty;
             if (tradeListener_) {
                 tradeListener_(trade);
             }
@@ -376,7 +386,7 @@ void FastOrderBook::matchAgainstAsks(OrderResult& result, OrderId takerId, Price
     }
 }
 
-void FastOrderBook::matchAgainstBids(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts) {
+void FastOrderBook::matchAgainstBids(OrderId takerId, Price takerPrice, Quantity& remainingQty, int64_t& notional, OrderType type, Timestamp ts) {
     while (remainingQty > 0 && bestBidLevel_ != nullptr) {
         FastPriceLevel* bestBid = bestBidLevel_;
         if (type != OrderType::MARKET && bestBid->price < takerPrice) {
@@ -395,7 +405,8 @@ void FastOrderBook::matchAgainstBids(OrderResult& result, OrderId takerId, Price
                 .timestamp = ts,
                 .takerSide = Side::SELL
             };
-            result.trades.push_back(trade);
+            fills_.push_back(trade);
+            notional += static_cast<int64_t>(trade.price) * matchQty;
             if (tradeListener_) {
                 tradeListener_(trade);
             }

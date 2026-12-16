@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -j"$(nproc)" all CXX=${{ matrix.compiler }}
+      - name: Unit, regression and differential tests
+        run: make test CXX=${{ matrix.compiler }}
+      - name: Benchmark smoke run (checks both books agree; timings not meaningful on CI)
+        run: ./bin/benchmark_order_book 200000 1 1
+
+  sanitizers:
+    name: Tests under ASan + UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run tests with sanitizers
+        run: make sanitize CXX=g++

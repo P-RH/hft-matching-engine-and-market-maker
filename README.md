@@ -2,6 +2,8 @@
 
 A limit order book matching engine (two implementations, benchmarked against each other) and an Avellaneda-Stoikov market maker that quotes inside that engine against simulated order flow, in C++20.
 
+[![CI](https://github.com/P-RH/hft-matching-engine-and-market-maker/actions/workflows/ci.yml/badge.svg)](https://github.com/P-RH/hft-matching-engine-and-market-maker/actions/workflows/ci.yml)
+
 ---
 
 ## Architecture Overview
@@ -49,42 +51,86 @@ A limit order book matching engine (two implementations, benchmarked against eac
   - `IOC` (Immediate-or-Cancel): Matches eligible resting depth up to limit price; unfulfilled remainder cancelled immediately without resting.
   - `CANCEL`: $O(1)$ order lookup and queue removal from anywhere in the price level.
 - **Matching Pipeline**: Partial fills, multi-level crossing ("walking the book"), queue priority preservation for partially filled maker orders.
+- **Execution reports**: `OrderResult` carries the exact executed notional (sum of price x quantity) and the average fill price as a `double`, so 3 @ 100 + 1 @ 101 reports 100.25, not a truncated 100.
 - **Input validation** (identical in both books):
   - Order id `0` is reserved and rejected (it is the empty-slot marker of the flat hash map).
+  - **Order ids must be strictly increasing within a session** (from construction or `clear()`). An id at or below the last accepted one is rejected, so ids are never reused, even after the order filled or was cancelled. This is how exchange-assigned order reference numbers behave (for example NASDAQ ITCH); a gateway receiving arbitrary client order ids would map them to such numbers. It costs one comparison and no memory, where remembering every id ever seen would grow without bound. A rejected order does not use up its id.
   - Every book has a `PriceBand` (default `[1, 1,048,575]` ticks). `LIMIT` and `IOC` orders priced outside it are rejected, like an exchange's price collars. `MARKET` orders are unaffected.
 
 ### 2. Implementation Differences
 | Component | Baseline (`MapOrderBook`) | Optimized (`FastOrderBook`) | Notes |
 |---|---|---|---|
-| **Order Memory** | Heap node per order (`std::list`) | `MemoryPool<Order>` slab allocator | No per-order `malloc`/`free` for resting orders. Fill reports (`OrderResult::trades`) still use a `std::vector`. |
+| **Order Memory** | Heap node per order (`std::list`) | `MemoryPool<Order>` slab allocator | No per-order `malloc`/`free` for resting orders. |
+| **Fill reports** | Reused per-book buffer | Reused per-book buffer | `OrderResult::trades` is a `std::span` into a buffer the book owns and reserves up front, valid until the next call on that book. It only grows when one order fills against more resting orders than any order before it. A test counts heap allocations and checks `FastOrderBook` makes **none** over 200,000 mixed messages after warm-up. |
 | **FIFO Queue** | `std::list<Order>` | Intrusive doubly-linked pointers on `Order` | $O(1)$ unlink on cancel from anywhere in the queue. |
-| **Price Levels** | Red-black tree (`std::map`) | Flat ladder indexed by `price - band.minPrice`, in 64K-level chunks allocated on first use | Level lookup is $O(1)$. Memory is bounded by the band width (about 3 MB per touched chunk); an out-of-band price is rejected rather than allocated. Opening a *new* level walks the list of active levels from the best price, so it is $O(\text{levels between})$. |
+| **Price Levels** | Red-black tree (`std::map`), $O(\log L)$ | Flat ladder indexed by `price - band.minPrice`, in 64K-level chunks allocated on first use, plus a two-sided occupancy bitmap | Level lookup is $O(1)$. Active levels are also kept in a best-first linked list; a **new** level is linked next to its nearest better neighbour, which a hierarchical bitmap (`LevelBitmap`, one bit per tick, 64-way summary words, `ctz`/`clz` to descend) finds in $O(\log_{64} N)$: 4 word reads for the default band, whatever the number of active levels. Memory: about 3 MB per touched ladder chunk plus 128 KB of bitmap per side for the default band; bands wider than $2^{28}$ ticks are refused. |
 | **Order ID Lookup** | `std::unordered_map` | Open-addressing hash table, linear probing | Contiguous slots, no per-entry allocation. |
 
+The trade listener (`setTradeListener`) is a `std::function`: one indirect call per fill, no allocation per call.
+
 ### 3. Benchmark Methodology
-`make benchmark` replays one synthetic workload of 3,000,000 messages (60% limit, 25% cancel, 10% market, 5% IOC) through both books.
+`make benchmark` runs three scenarios through both books. The two workloads are 3,000,000 messages each (60% limit, 25% cancel, 10% market, 5% IOC):
+
+- **Near-touch flow.** New limits land 1-10 ticks from a mid that moves about 2 ticks per message. The book stays thin (about 55 resting orders on average).
+- **Deep book.** Limit distance from mid is drawn from an exponential distribution with a 400-tick mean (capped at 50,000), and the resting order count is capped at 200,000 (above it, a limit becomes a cancel). About 100,000 orders rest on average, over thousands of levels, so new levels regularly open far behind the best price.
+- **Worst-case level insert.** 20,000 bid and 20,000 ask levels, each opened one tick behind every existing level. This isolates the cost of opening a level.
+
+For every workload:
 
 - **Cancels only target live orders.** The workload is generated by replaying it through a reference book, so every cancel names an order that is resting at that moment. The benchmark checks this (0 rejected cancels) and checks that both books return identical statuses for every message before timing anything.
-- **Throughput** is measured with no per-operation timer reads, 5 repetitions per book after a warm-up run, alternating which book goes first, and reported as the median with the [min, max] range.
+- **Throughput** is measured with no per-operation timer reads, 5 repetitions per book after a warm-up run, alternating which book goes first. It is reported as the median, mean ± standard deviation, coefficient of variation (CV) and [min, max]. The speedup is computed per repetition (Fast / Map from the same repetition) and reported as the median with its range.
 - **Per-operation latency** uses the CPU's cycle counter (`rdtscp` on x86, `cntvct_el0` on ARM; see `include/Timing.hpp`), calibrated against `steady_clock`. The benchmark prints the counter's tick length and the median cost of reading it twice, and subtracts that cost from every sample. Any percentile within 4 ticks of zero is marked `*`, meaning it is at the timer's resolution floor and is not a real measurement.
 - **Batched latency** times groups of 32 consecutive operations with one pair of counter reads and reports the per-operation mean of each group. This stays meaningful on coarse timers: on Apple Silicon `cntvct_el0` ticks at 24 MHz (41.7 ns), which is longer than a typical operation, so single-operation percentiles there are quantised to whole ticks and only the batched figures should be compared.
+- Latency passes are repeated 3 times per book (alternating order). Each percentile is the median across the 3 runs, with the [min, max] in the raw output.
 
 ### 4. Benchmark Results
-Measured on a shared cloud VM (Intel Xeon @ 2.10 GHz, 4 vCPU, Linux), g++ 13.3, `-O3 -march=native`. Expect different absolute numbers on other machines; the ratios are the more portable result.
+Measured on a shared cloud VM (Intel Xeon @ 2.10 GHz, 4 vCPU, Linux), g++ 13.3, `-O3 -march=native`, no CPU pinning. Expect different absolute numbers on other machines; the ratios are the more portable result. Run-to-run noise on this VM is substantial (CV up to about 10% within one run of the benchmark, more between separate runs), so differences of less than about 15% should not be read as real.
+
+**Throughput (Mops/s, median of 5; CV in brackets)**
+
+| Scenario | `MapOrderBook` | `FastOrderBook` | Fast / Map (paired, median [range]) |
+|---|---|---|---|
+| Near-touch flow | 13.25 (0.2%) | 22.29 (11.2%) | **1.68x** [1.66, 2.04] |
+| Deep book | 2.80 (5.7%) | 8.59 (9.8%) | **3.07x** [3.05, 3.43] |
+| Worst-case level insert, ns per insert | 106.6 | 93.3 | 1.14x |
+
+**Latency, deep book (ns, median of 3 runs)**
 
 | Metric | `MapOrderBook` | `FastOrderBook` | Map / Fast |
 |---|---|---|---|
-| **Throughput, median of 5** | 7.66 Mops/s [6.82, 8.38] | 16.05 Mops/s [12.55, 16.49] | **2.10x** |
-| Per-op latency p50 | 106.7 ns | 61.9 ns | 1.72x |
-| Per-op latency p90 | 187.6 ns | 131.4 ns | 1.43x |
-| Per-op latency p99 | 341.0 ns | 282.9 ns | 1.21x |
-| Per-op latency p99.9 | 583.8 ns | 448.6 ns | 1.30x |
-| Batch-of-32 mean per op, p50 | 109.7 ns | 55.4 ns | 1.98x |
-| Batch-of-32 mean per op, p99 | 255.7 ns | 107.5 ns | 2.38x |
+| Per-op p50 | 229.6 | 107.8 | 2.13x |
+| Per-op p90 | 860.9 | 293.9 | 2.93x |
+| Per-op p99 | 1535.7 | 550.4 | 2.79x |
+| Per-op p99.9 | 2661.7 | 879.1 | 3.03x |
+| Batch-of-32 mean per op, p50 | 265.4 | 74.1 | 3.58x |
+| Batch-of-32 mean per op, p99 | 946.4 | 136.1 | 6.95x |
 
-On this machine the TSC tick is 0.48 ns and a back-to-back pair of reads costs 21.9 ns, which is subtracted. `rdtscp` also waits for earlier instructions to finish, so the per-op figures include some serialisation cost: the Fast book's per-op mean (82 ns) is higher than its throughput implies (62 ns/op). Rare multi-microsecond maxima are page faults on first touch of a ladder chunk and VM scheduling noise.
+**Latency, near-touch flow (ns, median of 3 runs)**
 
-**Known limitations of this workload.** New limit orders land 1-10 ticks from a mid that moves about 2 ticks per message, so the book stays thin (about 55 resting orders on average) and the slow path of opening a level far from the best price is rarely exercised. A deep-book scenario and replay of real market data are still to do.
+| Metric | `MapOrderBook` | `FastOrderBook` | Map / Fast |
+|---|---|---|---|
+| Per-op p50 | 73.9 | 45.2 | 1.63x |
+| Per-op p90 | 126.1 | 127.8 | 0.99x |
+| Per-op p99 | 219.1 | 283.5 | 0.77x |
+| Per-op p99.9 | 378.3 | 466.1 | 0.81x |
+| Batch-of-32 mean per op, p50 | 72.6 | 43.8 | 1.66x |
+| Batch-of-32 mean per op, p99 | 104.0 | 80.2 | 1.30x |
+
+On this machine the TSC tick is 0.44 ns and a back-to-back pair of reads costs 16.5 ns, which is subtracted. `rdtscp` also waits for earlier instructions to finish, so per-op figures include some serialisation cost. On the thin near-touch book the Fast book is faster at the median and on average, but its per-op tail (p99, p99.9) is no better than the map's; the batched figures, which are less distorted by the timer, still favour it at p99. Rare maxima of 1-2 ms in the Fast book are the first touch of a ladder chunk (65,536 levels initialised at once) and VM scheduling noise.
+
+**Before and after this round of changes** (same machine and benchmark, previous `main` vs now, separate runs):
+
+| | Before | After |
+|---|---|---|
+| Fast, worst-case level insert | 13,711 ns/insert | **93 ns/insert** (147x faster; was 115x slower than `std::map`, now on par) |
+| Fast, deep book throughput | 6.31 Mops/s | 8.59 Mops/s |
+| Fast, near-touch throughput | 14.71 Mops/s | 22.29 Mops/s |
+| Map, deep book throughput | 2.39 Mops/s | 2.80 Mops/s |
+| Map, near-touch throughput | 10.31 Mops/s | 13.25 Mops/s |
+
+Both books gained from two shared changes: the duplicate-id check is now one comparison instead of a hash lookup, and fill reports no longer allocate a `std::vector` per trading order. The Fast book additionally gained the bitmap level index. The "before" run was noisier (CV up to 24%), so treat the smaller throughput gains as approximate; the level-insert result is far outside the noise.
+
+**Known limitations.** Both workloads are synthetic; replaying real market data (for example LOBSTER or a NASDAQ ITCH sample) is still to do. The CI badge only checks that the code builds and the tests pass; CI timings are not meaningful and are not published.
 
 ---
 
@@ -288,7 +334,11 @@ make all
 # 2. Run the unit, regression and differential tests
 make test
 
-# 3. Run the throughput & latency benchmark (3M orders, 5 repetitions)
+# 2b. Run the same tests under AddressSanitizer + UndefinedBehaviorSanitizer
+make sanitize
+
+# 3. Run the benchmark: near-touch, deep-book and level-insert scenarios
+#    (3M orders per workload, 5 throughput and 3 latency repetitions)
 make benchmark
 
 # 4. Market making inside the matching engine (calibration, test set, sensitivity; about 1 minute)

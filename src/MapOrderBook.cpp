@@ -6,6 +6,7 @@ namespace lob {
 
 MapOrderBook::MapOrderBook(PriceBand band) : priceBand_(band) {
     priceBand_.validate();
+    fills_.reserve(1024);
 }
 
 void MapOrderBook::clear() {
@@ -14,6 +15,8 @@ void MapOrderBook::clear() {
     orderMap_.clear();
     totalBidVolume_ = 0;
     totalAskVolume_ = 0;
+    fills_.clear();
+    lastAcceptedId_ = INVALID_ORDER_ID;
 }
 
 bool MapOrderBook::hasOrder(OrderId id) const {
@@ -89,6 +92,7 @@ OrderResult MapOrderBook::processOrder(OrderId id, Side side, OrderType type, Pr
     OrderResult result;
     result.orderId = id;
     result.originalQuantity = qty;
+    fills_.clear();
 
     // Reject: reserved id 0, zero quantity, or a priced order outside the band.
     if (id == INVALID_ORDER_ID || qty == 0 ||
@@ -97,28 +101,28 @@ OrderResult MapOrderBook::processOrder(OrderId id, Side side, OrderType type, Pr
         return result;
     }
 
-    if (orderMap_.find(id) != orderMap_.end()) {
+    // Ids must increase (see Common.hpp); this also catches duplicates of resting orders.
+    if (id <= lastAcceptedId_) {
         result.status = OrderStatus::REJECTED;
         return result;
     }
+    lastAcceptedId_ = id;
 
     Quantity remainingQty = qty;
-    int64_t totalExecutedNotional = 0;
+    int64_t notional = 0;
 
     if (side == Side::BUY) {
-        matchAgainstAsks(result, id, price, remainingQty, type, ts);
+        matchAgainstAsks(id, price, remainingQty, notional, type, ts);
     } else {
-        matchAgainstBids(result, id, price, remainingQty, type, ts);
+        matchAgainstBids(id, price, remainingQty, notional, type, ts);
     }
 
     result.filledQuantity = qty - remainingQty;
     result.remainingQuantity = remainingQty;
-
-    for (const auto& tr : result.trades) {
-        totalExecutedNotional += static_cast<int64_t>(tr.price) * tr.quantity;
-    }
+    result.executedNotional = notional;
+    result.trades = std::span<const Trade>(fills_.data(), fills_.size());
     if (result.filledQuantity > 0) {
-        result.executedAvgPrice = totalExecutedNotional / result.filledQuantity;
+        result.executedAvgPrice = static_cast<double>(notional) / static_cast<double>(result.filledQuantity);
     }
 
     if (remainingQty == 0) {
@@ -183,7 +187,7 @@ OrderResult MapOrderBook::processOrder(OrderId id, Side side, OrderType type, Pr
     return result;
 }
 
-void MapOrderBook::matchAgainstAsks(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts) {
+void MapOrderBook::matchAgainstAsks(OrderId takerId, Price takerPrice, Quantity& remainingQty, int64_t& notional, OrderType type, Timestamp ts) {
     while (remainingQty > 0 && !asks_.empty()) {
         auto bestAskIt = asks_.begin();
         Price bestAskPrice = bestAskIt->first;
@@ -207,7 +211,8 @@ void MapOrderBook::matchAgainstAsks(OrderResult& result, OrderId takerId, Price 
                 .timestamp = ts,
                 .takerSide = Side::BUY
             };
-            result.trades.push_back(trade);
+            fills_.push_back(trade);
+            notional += static_cast<int64_t>(trade.price) * matchQty;
             if (tradeListener_) {
                 tradeListener_(trade);
             }
@@ -232,7 +237,7 @@ void MapOrderBook::matchAgainstAsks(OrderResult& result, OrderId takerId, Price 
     }
 }
 
-void MapOrderBook::matchAgainstBids(OrderResult& result, OrderId takerId, Price takerPrice, Quantity& remainingQty, OrderType type, Timestamp ts) {
+void MapOrderBook::matchAgainstBids(OrderId takerId, Price takerPrice, Quantity& remainingQty, int64_t& notional, OrderType type, Timestamp ts) {
     while (remainingQty > 0 && !bids_.empty()) {
         auto bestBidIt = bids_.begin();
         Price bestBidPrice = bestBidIt->first;
@@ -256,7 +261,8 @@ void MapOrderBook::matchAgainstBids(OrderResult& result, OrderId takerId, Price 
                 .timestamp = ts,
                 .takerSide = Side::SELL
             };
-            result.trades.push_back(trade);
+            fills_.push_back(trade);
+            notional += static_cast<int64_t>(trade.price) * matchQty;
             if (tradeListener_) {
                 tradeListener_(trade);
             }
